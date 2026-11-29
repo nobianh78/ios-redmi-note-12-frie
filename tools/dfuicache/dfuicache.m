@@ -532,18 +532,29 @@ static int run_sample(pid_t pid, int iters)
                 uint64_t pc = (uint64_t)arm_thread_state64_get_pc(st);
                 uint64_t lr = (uint64_t)arm_thread_state64_get_lr(st);
                 uint64_t fp = (uint64_t)arm_thread_state64_get_fp(st);
-                uint64_t f0[2] = {0, 0}, f1[2] = {0, 0};
-                vm_size_t osz = 0;
-                if (fp && vm_read_overwrite(task, (vm_address_t)fp, 16, (vm_address_t)f0, &osz) == KERN_SUCCESS && f0[0]) {
-                    vm_read_overwrite(task, (vm_address_t)f0[0], 16, (vm_address_t)f1, &osz);
+                uint64_t bt[10];
+                int nb = 0;
+                memset(bt, 0, sizeof(bt));
+                uint64_t cur_fp = fp;
+                for (int d = 0; d < 10 && cur_fp && (cur_fp & 7) == 0; d++) {
+                    uint64_t pair[2] = {0, 0};
+                    vm_size_t osz = 0;
+                    if (vm_read_overwrite(task, (vm_address_t)cur_fp, 16, (vm_address_t)pair, &osz) != KERN_SUCCESS || osz != 16)
+                        break;
+                    if (!pair[1]) break;
+                    bt[nb++] = pair[1] - dsc_slide;
+                    if (pair[0] <= cur_fp || pair[0] - cur_fp > 0x100000) break;
+                    cur_fp = pair[0];
                 }
                 if (cpu > 0 || rs == TH_STATE_RUNNING || it == 0) {
-                    fprintf(stdout, "S[%d] t%u cpu=%d rs=%d pc=0x%llx lr=0x%llx bt1=0x%llx bt2=0x%llx\n",
+                    fprintf(stdout, "S[%d] t%u cpu=%d rs=%d pc=0x%llx lr=0x%llx",
                             it, i, cpu, rs,
                             (unsigned long long)(pc - dsc_slide),
-                            (unsigned long long)(lr - dsc_slide),
-                            (unsigned long long)(f0[1] ? f0[1] - dsc_slide : 0),
-                            (unsigned long long)(f1[1] ? f1[1] - dsc_slide : 0));
+                            (unsigned long long)(lr - dsc_slide));
+                    for (int d = 0; d < nb; d++) {
+                        fprintf(stdout, " b%d=0x%llx", d + 1, (unsigned long long)bt[d]);
+                    }
+                    fprintf(stdout, "\n");
                 }
             }
             mach_port_deallocate(mach_task_self(), threads[i]);
@@ -623,6 +634,12 @@ static int run_gputest(int draw_rects)
         uint64_t us = ((t1 - t0) * tb.numer / tb.denom) / 1000ULL;
         fprintf(stdout, "gputest: G1 submit 4 rects -> kr=0x%x done=%llu rc=%lld in %llu us\n",
                 kr, (unsigned long long)res[0], (long long)res[1], (unsigned long long)us);
+        outCnt = 6;
+        if (pCall(conn, 0x100, NULL, 0, NULL, 0, info, &outCnt, NULL, NULL) == KERN_SUCCESS) {
+            fprintf(stdout, "gputest: post mhz=%llu irqs=%llu comp=%llu g1_jobs=%llu\n",
+                    (unsigned long long)info[1], (unsigned long long)info[3],
+                    (unsigned long long)info[4], (unsigned long long)info[5]);
+        }
     }
     pClose(conn);
     fflush(stdout);
@@ -644,11 +661,10 @@ static int run_batt(void)
     pRel(svc);
     if (kr != KERN_SUCCESS || !cf) { fprintf(stdout, "batt: props err 0x%x\n", kr); return 3; }
     NSDictionary *d = CFBridgingRelease(cf);
-    fprintf(stdout, "batt: pct=%@/%@ chg=%@ ext=%@ full=%@ mv=%@ ma=%@ vbus=%@\n",
+    out([NSString stringWithFormat:@"batt: pct=%@/%@ chg=%@ ext=%@ full=%@ mv=%@ ma=%@ vbus=%@",
             d[@"CurrentCapacity"], d[@"MaxCapacity"], d[@"IsCharging"],
             d[@"ExternalConnected"], d[@"FullyCharged"],
-            d[@"Voltage"], d[@"Amperage"], d[@"AdapterVoltage"]);
-    fflush(stdout);
+            d[@"Voltage"], d[@"Amperage"], d[@"AdapterVoltage"]]);
     return 0;
 }
 

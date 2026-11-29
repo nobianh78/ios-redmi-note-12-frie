@@ -9,6 +9,7 @@
 #import <UIKit/UIKit.h>
 #include <dlfcn.h>
 #include <mach/mach.h>
+#include <mach/mach_time.h>
 #include <mach/arm/thread_status.h>
 #include <mach-o/dyld_images.h>
 #include <stdio.h>
@@ -557,12 +558,113 @@ static int run_sample(pid_t pid, int iters)
     return 0;
 }
 
+typedef CFMutableDictionaryRef (*fn_IOServiceMatching)(const char *);
+typedef uint32_t (*fn_IOServiceGetMatchingService)(mach_port_t, CFDictionaryRef);
+typedef kern_return_t (*fn_IOServiceOpen)(uint32_t, task_t, uint32_t, uint32_t *);
+typedef kern_return_t (*fn_IOServiceClose)(uint32_t);
+typedef kern_return_t (*fn_IOConnectCallMethod)(uint32_t, uint32_t, const uint64_t *, uint32_t,
+    const void *, size_t, uint64_t *, uint32_t *, void *, size_t *);
+typedef kern_return_t (*fn_IORegistryEntryCreateCFProperties)(uint32_t, CFMutableDictionaryRef *,
+    CFAllocatorRef, uint32_t);
+typedef kern_return_t (*fn_IOObjectRelease)(uint32_t);
+
+struct DFGpuCmd {
+    uint32_t op, arg0, arg1, arg2, arg3, color;
+    uint64_t job_va;
+};
+struct DFGpuSubmitHeader {
+    uint32_t magic, target_sid, cmd_count, flags;
+};
+
+static int run_gputest(int draw_rects)
+{
+    void *h = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_LAZY);
+    if (!h) { fprintf(stdout, "gputest: dlopen IOKit failed\n"); return 1; }
+    fn_IOServiceMatching pMatch = (fn_IOServiceMatching)dlsym(h, "IOServiceMatching");
+    fn_IOServiceGetMatchingService pGet = (fn_IOServiceGetMatchingService)dlsym(h, "IOServiceGetMatchingService");
+    fn_IOServiceOpen pOpen = (fn_IOServiceOpen)dlsym(h, "IOServiceOpen");
+    fn_IOServiceClose pClose = (fn_IOServiceClose)dlsym(h, "IOServiceClose");
+    fn_IOConnectCallMethod pCall = (fn_IOConnectCallMethod)dlsym(h, "IOConnectCallMethod");
+    fn_IOObjectRelease pRel = (fn_IOObjectRelease)dlsym(h, "IOObjectRelease");
+    uint32_t svc = pGet(0, pMatch("IOAcceleratorES"));
+    if (!svc) { fprintf(stdout, "gputest: IOAcceleratorES not found\n"); return 2; }
+    uint32_t conn = 0;
+    kern_return_t kr = pOpen(svc, mach_task_self(), 0, &conn);
+    pRel(svc);
+    if (kr != KERN_SUCCESS) { fprintf(stdout, "gputest: IOServiceOpen err 0x%x\n", kr); return 3; }
+
+    uint64_t info[6] = {0};
+    uint32_t outCnt = 6;
+    kr = pCall(conn, 0x100, NULL, 0, NULL, 0, info, &outCnt, NULL, NULL);
+    fprintf(stdout, "gputest: info kr=0x%x gpu_id=0x%llx mhz=%llu armed=%llu irqs=%llu comp=%llu g1_jobs=%llu\n",
+            kr, (unsigned long long)info[0], (unsigned long long)info[1],
+            (unsigned long long)info[2], (unsigned long long)info[3],
+            (unsigned long long)info[4], (unsigned long long)info[5]);
+    if (draw_rects) {
+        struct {
+            struct DFGpuSubmitHeader hdr;
+            struct DFGpuCmd cmds[4];
+        } batch;
+        memset(&batch, 0, sizeof(batch));
+        batch.hdr.magic = 0x44464731U;
+        batch.hdr.target_sid = 0; /* direct to physical LCD FB */
+        batch.hdr.cmd_count = 4;
+        batch.cmds[0] = (struct DFGpuCmd){ 1,  80, 120, 220, 80, 0xFFFF3B30U, 0 };
+        batch.cmds[1] = (struct DFGpuCmd){ 1, 310, 120, 220, 80, 0xFF34C759U, 0 };
+        batch.cmds[2] = (struct DFGpuCmd){ 1, 540, 120, 220, 80, 0xFF007AFFU, 0 };
+        batch.cmds[3] = (struct DFGpuCmd){ 1, 770, 120, 220, 80, 0xFFFFCC00U, 0 };
+        uint64_t res[2] = {0};
+        uint32_t rcnt = 2;
+        uint64_t t0 = mach_absolute_time();
+        kr = pCall(conn, 0x103, NULL, 0, &batch, sizeof(batch), res, &rcnt, NULL, NULL);
+        uint64_t t1 = mach_absolute_time();
+        mach_timebase_info_data_t tb = {1, 1};
+        mach_timebase_info(&tb);
+        uint64_t us = ((t1 - t0) * tb.numer / tb.denom) / 1000ULL;
+        fprintf(stdout, "gputest: G1 submit 4 rects -> kr=0x%x done=%llu rc=%lld in %llu us\n",
+                kr, (unsigned long long)res[0], (long long)res[1], (unsigned long long)us);
+    }
+    pClose(conn);
+    fflush(stdout);
+    return kr == KERN_SUCCESS ? 0 : 4;
+}
+
+static int run_batt(void)
+{
+    void *h = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_LAZY);
+    if (!h) { fprintf(stdout, "batt: dlopen IOKit failed\n"); return 1; }
+    fn_IOServiceMatching pMatch = (fn_IOServiceMatching)dlsym(h, "IOServiceMatching");
+    fn_IOServiceGetMatchingService pGet = (fn_IOServiceGetMatchingService)dlsym(h, "IOServiceGetMatchingService");
+    fn_IORegistryEntryCreateCFProperties pProps = (fn_IORegistryEntryCreateCFProperties)dlsym(h, "IORegistryEntryCreateCFProperties");
+    fn_IOObjectRelease pRel = (fn_IOObjectRelease)dlsym(h, "IOObjectRelease");
+    uint32_t svc = pGet(0, pMatch("IOPMPowerSource"));
+    if (!svc) { fprintf(stdout, "batt: IOPMPowerSource not found\n"); return 2; }
+    CFMutableDictionaryRef cf = NULL;
+    kern_return_t kr = pProps(svc, &cf, kCFAllocatorDefault, 0);
+    pRel(svc);
+    if (kr != KERN_SUCCESS || !cf) { fprintf(stdout, "batt: props err 0x%x\n", kr); return 3; }
+    NSDictionary *d = CFBridgingRelease(cf);
+    fprintf(stdout, "batt: pct=%@/%@ chg=%@ ext=%@ full=%@ mv=%@ ma=%@ vbus=%@\n",
+            d[@"CurrentCapacity"], d[@"MaxCapacity"], d[@"IsCharging"],
+            d[@"ExternalConnected"], d[@"FullyCharged"],
+            d[@"Voltage"], d[@"Amperage"], d[@"AdapterVoltage"]);
+    fflush(stdout);
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     @autoreleasepool {
         if (argc > 1 && !strcmp(argv[1], "seed")) {
             run_seed();
             return 0;
+        }
+        if (argc > 1 && !strcmp(argv[1], "gputest")) {
+            int draw = (argc > 2 && !strcmp(argv[2], "info")) ? 0 : 1;
+            return run_gputest(draw);
+        }
+        if (argc > 1 && !strcmp(argv[1], "batt")) {
+            return run_batt();
         }
         if (argc > 2 && !strcmp(argv[1], "z64")) {
             int s = (argc > 3) ? atoi(argv[3]) : 0;

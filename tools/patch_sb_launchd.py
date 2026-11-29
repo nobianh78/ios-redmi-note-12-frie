@@ -333,6 +333,7 @@ def main():
         'Label': 'com.darwinfire.seed',
         'ProgramArguments': ['/usr/bin/zprint', 'seed'],
         'RunAtLoad': True,
+        'JetsamProperties': {'JetsamMemoryLimit': 64},
         'StandardOutPath': '/dev/console',
         'StandardErrorPath': '/dev/console',
     }

@@ -599,8 +599,8 @@ dfp_syv690_configure(uint8_t r0b)
 	if (dfp_i2c6_write_reg(SYV690_ADDR, 0x00, iinlim) != 0) {
 		return -1;
 	}
-	/* REG02: CONV_START=1, CONV_RATE=1 (continuous 1s ADC for BATV/VBUSV/ICHGR) */
-	(void)dfp_syv690_update_bits(0x02, 0xC0u, 0xC0u);
+	/* REG02: CONV_START=1, CONV_RATE=1 when VBUS good; one-shot CONV_START=1 on battery */
+	(void)dfp_syv690_update_bits(0x02, 0xC0u, (r0b & 0x04u) ? 0xC0u : 0x80u);
 	/* REG03: WD_RST=1 (bit 6), OTG_CONFIG=0 (bit 5), CHG_CONFIG=1 (bit 4) */
 	(void)dfp_syv690_update_bits(0x03, 0x70u, 0x50u);
 	/* REG04: ICHG (512 mA on PC USB, 1536-1792 mA on wall charger) */
@@ -608,8 +608,8 @@ dfp_syv690_configure(uint8_t r0b)
 	/* REG06 (VREG): NEVER write above LK's stock battery ceiling! Leave untouched. */
 	/* REG07: WATCHDOG[5:4] = 01 (40s safety watchdog; kicked every 5s by dfp_thread) */
 	(void)dfp_syv690_update_bits(0x07, 0x30u, 0x10u);
-	/* REG0D: FORCE_VINDPM=1 (bit 7), VINDPM=0x13 (2600 + 19*100 = 4500 mV) */
-	(void)dfp_i2c6_write_reg(SYV690_ADDR, 0x0D, 0x93u);
+	/* REG0D: FORCE_VINDPM=1 (bit 7), VINDPM=0x12 (2600 + 18*100 = 4400 mV, tolerant of PC USB droop) */
+	(void)dfp_i2c6_write_reg(SYV690_ADDR, 0x0D, 0x92u);
 	return 0;
 }
 
@@ -621,8 +621,9 @@ dfp_syv690_poll(int log_now)
 	if (dfp_i2c6_read_reg(SYV690_ADDR, 0x0B, &r0b) != 0) return;
 	if (dfp_i2c6_read_reg(SYV690_ADDR, 0x00, &r00) != 0) return;
 
+	int pg = (r0b & 0x04u) ? 1 : 0;
 	/* If cable was unplugged (PG_STAT == 0), clear stale dfu_configured flag */
-	if (!(r0b & 0x04u)) {
+	if (!pg) {
 		dfu_configured = 0;
 	}
 	/* Re-apply dynamic PC USB (500 mA) vs Wall Charger (1500-2000 mA) current limit & kick WDT */
@@ -639,24 +640,30 @@ dfp_syv690_poll(int log_now)
 	} else {
 		/* Kick WD_RST (bit 6) and keep CHG_CONFIG=1 (bit 4) */
 		(void)dfp_syv690_update_bits(0x03, 0x70u, 0x50u);
-		/* Ensure continuous ADC stays on */
-		(void)dfp_syv690_update_bits(0x02, 0xC0u, 0xC0u);
+		/* Trigger ADC: continuous 1s when VBUS present; one-shot CONV_START on battery! */
+		(void)dfp_syv690_update_bits(0x02, 0xC0u, pg ? 0xC0u : 0x80u);
 	}
 
 	(void)dfp_i2c6_read_reg(SYV690_ADDR, 0x0C, &r0c);
 	(void)dfp_i2c6_read_reg(SYV690_ADDR, 0x0E, &r0e);
+	if ((r0e & 0x7fu) == 0u) {
+		/* ADC conversion not latched yet: pulse one-shot CONV_START and wait 120ms */
+		(void)dfp_syv690_update_bits(0x02, 0xC0u, 0x80u);
+		IOSleep(120);
+		(void)dfp_i2c6_read_reg(SYV690_ADDR, 0x0E, &r0e);
+	}
 	(void)dfp_i2c6_read_reg(SYV690_ADDR, 0x11, &r11);
 	(void)dfp_i2c6_read_reg(SYV690_ADDR, 0x12, &r12);
 	(void)dfp_i2c6_read_reg(SYV690_ADDR, 0x03, &r03);
 
-	uint32_t vbat_mv = 2304u + (uint32_t)(r0e & 0x7fu) * 20u;
+	uint32_t vbat_raw = (uint32_t)(r0e & 0x7fu);
+	uint32_t vbat_mv = vbat_raw ? (2304u + vbat_raw * 20u) : (df_batt_valid ? df_batt_mv : 3700u);
 	uint32_t vbus_mv = (r11 & 0x80u) ? (2600u + (uint32_t)(r11 & 0x7fu) * 100u) : 0u;
 	int32_t  ichg_ma = (int32_t)(r12 & 0x7fu) * 50;
 	uint32_t chrg_stat = (r0b >> 3) & 3u; /* 0=not, 1=pre, 2=fast, 3=done */
-	int pg = (r0b & 0x04u) ? 1 : 0;
 	int charging = (chrg_stat == 1u || chrg_stat == 2u) ? 1 : 0;
 	int full = (chrg_stat == 3u) ? 1 : 0;
-	uint32_t pct = full ? 100u : dfp_mv_to_pct(vbat_mv, charging);
+	uint32_t pct = full ? 100u : (vbat_raw ? dfp_mv_to_pct(vbat_mv, charging) : (df_batt_valid ? df_batt_pct : 50u));
 
 	/* Simple EMA smoothing on battery % after first valid reading */
 	if (df_batt_valid && !full) {

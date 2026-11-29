@@ -95,6 +95,23 @@ extern "C" int df_mali_fill_rect(uint64_t target_gpu_va, uint32_t fb_w, uint32_t
     uint32_t fb_stride, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
     uint32_t argb, void *target_kva, uint32_t target_alloc_sz);
 extern "C" int df_mali_submit_raw(uint64_t job_va, uint32_t slot, uint32_t *out_raw);
+struct df_mali_quad_desc {
+  uint32_t kind;
+  uint32_t flags;
+  uint64_t src_gpu_va;
+  uint32_t src_w;
+  uint32_t src_h;
+  uint32_t src_bpr;
+  uint16_t sc_x0, sc_y0, sc_x1, sc_y1;
+  uint32_t pos_f32[8];
+  uint32_t ubo_f32[16];
+};
+extern "C" int df_mali_submit_quads(uint64_t target_gpu_va, uint32_t fb_w, uint32_t fb_h,
+    uint32_t fb_stride, uint32_t batch_flags, uint32_t clear_argb,
+    uint32_t dirty_x0, uint32_t dirty_y0, uint32_t dirty_x1, uint32_t dirty_y1,
+    const struct df_mali_quad_desc *quads, uint32_t count,
+    void *target_kva, uint32_t target_alloc_sz,
+    uint32_t *out_tiler_us, uint32_t *out_frag_us);
 extern "C" void df_mali_get_stats(uint32_t *gpu_id, uint32_t *gpu_mhz, uint32_t *armed,
     uint32_t *irq_cnt, uint32_t *comp_frames, uint32_t *g1_jobs);
 
@@ -132,6 +149,32 @@ struct DFGpuSubmitHeader {
   uint32_t cmd_count;
   uint32_t flags;
 };
+
+/* G2 userspace quad batch structs (DFIOAcceleratorUC sel 0x104) */
+#define DF_GPU_G2_MAGIC     0x44464732U /* "DFG2" */
+#define DF_GPU_G2_MAX_QUADS 128U
+#define DF_GPU_SID_WALL     0xFFFFFFFFU /* built-in 544x1200 wallpaper @ 0x30000000 */
+
+struct DFGpuQuadIn {
+  uint32_t kind;        /* 0=SOLID, 1=TEX, 2=BLUR */
+  uint32_t flags;       /* bit0=blend_over, bit1=nearest */
+  uint32_t src_sid;     /* 0, 1..63 IOSurface, or DF_GPU_SID_WALL */
+  uint32_t reserved;
+  uint16_t sc_x0, sc_y0, sc_x1, sc_y1;
+  uint32_t pos_f32[8];  /* 4 (x,y) screen coords (TRIANGLE_STRIP) */
+  uint32_t ubo_f32[16]; /* 64B shader uniform block */
+};
+
+struct DFGpuQuadBatchHeader {
+  uint32_t magic;       /* DF_GPU_G2_MAGIC */
+  uint32_t target_sid;  /* 0 = LCD FB, 1..63 = IOSurface */
+  uint32_t quad_count;  /* 1..128 */
+  uint32_t flags;       /* bit0=preserve_dst (preload), bit1=clear_dst */
+  uint32_t clear_argb;
+  uint16_t dirty_x0, dirty_y0, dirty_x1, dirty_y1;
+};
+
+static struct df_mali_quad_desc g_g2_quads[DF_GPU_G2_MAX_QUADS];
 
 static void df_flush_fb(void) {
   if (df_wdt) {
@@ -528,6 +571,108 @@ IOReturn DFIOAcceleratorUC::externalMethod(uint32_t selector,
     if (a->scalarOutputCount >= 1) a->scalarOutput[0] = done;
     if (a->scalarOutputCount >= 2) a->scalarOutput[1] = (uint64_t)(int64_t)last_rc;
     return (last_rc == 0) ? kIOReturnSuccess : kIOReturnError;
+  }
+  if (selector == 0x104U) { /* DF_GPU_SUBMIT_QUADS (Stage G2 batched Tiler+Fragment) */
+    if (!a->structureInput || a->structureInputSize < sizeof(DFGpuQuadBatchHeader)) {
+      return kIOReturnBadArgument;
+    }
+    const DFGpuQuadBatchHeader *hdr = (const DFGpuQuadBatchHeader *)a->structureInput;
+    if (hdr->magic != DF_GPU_G2_MAGIC || hdr->quad_count == 0 ||
+        hdr->quad_count > DF_GPU_G2_MAX_QUADS) {
+      return kIOReturnBadArgument;
+    }
+    size_t need = sizeof(DFGpuQuadBatchHeader) + (size_t)hdr->quad_count * sizeof(DFGpuQuadIn);
+    if (a->structureInputSize < need) {
+      return kIOReturnBadArgument;
+    }
+    uint32_t sid = hdr->target_sid;
+    uint32_t fb_w = DF_LCD_W, fb_h = DF_LCD_H, fb_bpr = DF_LCD_W * 4, fb_sz = DF_LCD_W * DF_LCD_H * 4;
+    void *fb_kva = NULL;
+    if (sid != 0) {
+      if (sid >= DF_IOS_MAX_SURFACES || !g_ios_lock) {
+        return kIOReturnBadArgument;
+      }
+      IOLockLock(g_ios_lock);
+      if (!g_ios_surfaces[sid].in_use || !g_ios_surfaces[sid].kva) {
+        IOLockUnlock(g_ios_lock);
+        return kIOReturnNotFound;
+      }
+      fb_kva = g_ios_surfaces[sid].kva;
+      fb_w = g_ios_surfaces[sid].width;
+      fb_h = g_ios_surfaces[sid].height;
+      fb_bpr = g_ios_surfaces[sid].bytes_per_row;
+      fb_sz = g_ios_surfaces[sid].alloc_size;
+      IOLockUnlock(g_ios_lock);
+    }
+    const DFGpuQuadIn *qin = (const DFGpuQuadIn *)((const uint8_t *)a->structureInput + sizeof(DFGpuQuadBatchHeader));
+    uint64_t target_va = 0;
+    uint32_t tiler_us = 0, frag_us = 0;
+    uint64_t cleaned_mask = 0;
+    IOLockLock(g_gpu_lock);
+    if (df_mali_map_surface(sid, fb_kva, fb_sz, &target_va) != 0) {
+      IOLockUnlock(g_gpu_lock);
+      return kIOReturnNotReady;
+    }
+    for (uint32_t i = 0; i < hdr->quad_count; i++) {
+      struct df_mali_quad_desc *qd = &g_g2_quads[i];
+      qd->kind = qin[i].kind;
+      qd->flags = qin[i].flags;
+      qd->src_gpu_va = 0;
+      qd->src_w = 0;
+      qd->src_h = 0;
+      qd->src_bpr = 0;
+      qd->sc_x0 = qin[i].sc_x0;
+      qd->sc_y0 = qin[i].sc_y0;
+      qd->sc_x1 = qin[i].sc_x1;
+      qd->sc_y1 = qin[i].sc_y1;
+      memcpy(qd->pos_f32, qin[i].pos_f32, sizeof(qd->pos_f32));
+      memcpy(qd->ubo_f32, qin[i].ubo_f32, sizeof(qd->ubo_f32));
+      if (qd->kind != 0U) {
+        uint32_t ssid = qin[i].src_sid;
+        if (ssid == DF_GPU_SID_WALL) {
+          qd->src_gpu_va = 0x30000000ULL; /* DF_MALI_WALL_VA */
+          qd->src_w = DF_WALL_W;
+          qd->src_h = DF_WALL_H;
+          qd->src_bpr = DF_WALL_W * 4U;
+        } else if (ssid >= 1U && ssid < DF_IOS_MAX_SURFACES && g_ios_lock) {
+          const void *skva = NULL;
+          uint32_t sw = 0, sh = 0, sbpr = 0, ssz = 0;
+          IOLockLock(g_ios_lock);
+          if (g_ios_surfaces[ssid].in_use && g_ios_surfaces[ssid].kva) {
+            skva = g_ios_surfaces[ssid].kva;
+            sw = g_ios_surfaces[ssid].width;
+            sh = g_ios_surfaces[ssid].height;
+            sbpr = g_ios_surfaces[ssid].bytes_per_row;
+            ssz = g_ios_surfaces[ssid].alloc_size;
+          }
+          IOLockUnlock(g_ios_lock);
+          uint64_t sva = 0;
+          if (skva && df_mali_map_surface(ssid, skva, ssz, &sva) == 0) {
+            qd->src_gpu_va = sva;
+            qd->src_w = sw;
+            qd->src_h = sh;
+            qd->src_bpr = sbpr;
+            if (!(cleaned_mask & (1ULL << ssid))) {
+              cleaned_mask |= (1ULL << ssid);
+              for (uintptr_t ca = (uintptr_t)skva & ~63UL; ca < (uintptr_t)skva + ssz; ca += 64) {
+                __asm__ volatile("dc cvac, %0" ::"r"(ca) : "memory");
+              }
+              __asm__ volatile("dsb sy" ::: "memory");
+            }
+          }
+        }
+      }
+    }
+    int rc = df_mali_submit_quads(target_va, fb_w, fb_h, fb_bpr,
+        hdr->flags, hdr->clear_argb,
+        hdr->dirty_x0, hdr->dirty_y0, hdr->dirty_x1, hdr->dirty_y1,
+        g_g2_quads, hdr->quad_count, fb_kva, fb_sz, &tiler_us, &frag_us);
+    IOLockUnlock(g_gpu_lock);
+    if (a->scalarOutputCount >= 1) a->scalarOutput[0] = (rc == 0) ? hdr->quad_count : 0;
+    if (a->scalarOutputCount >= 2) a->scalarOutput[1] = tiler_us;
+    if (a->scalarOutputCount >= 3) a->scalarOutput[2] = frag_us;
+    if (a->scalarOutputCount >= 4) a->scalarOutput[3] = (uint64_t)(int64_t)rc;
+    return (rc == 0) ? kIOReturnSuccess : kIOReturnError;
   }
   return kIOReturnUnsupported;
 }

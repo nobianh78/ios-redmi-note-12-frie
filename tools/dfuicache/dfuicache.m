@@ -8,6 +8,7 @@
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 #include <dlfcn.h>
+#include <fcntl.h>
 #include <mach/mach.h>
 #include <mach/mach_time.h>
 #include <mach/arm/thread_status.h>
@@ -158,22 +159,63 @@ static void write_plist(NSString *rel, uid_t uid, gid_t gid, mode_t mode, NSDict
 
 static BOOL unpack_zlib_file(const char *src_path, const char *dst_path, uid_t uid, gid_t gid, mode_t mode, size_t *out_sz)
 {
-    NSData *z = [NSData dataWithContentsOfFile:[NSString stringWithUTF8String:src_path]];
-    if (!z || z.length < 16) return NO;
-    const uint8_t *zb = (const uint8_t *)z.bytes;
-    // Format: 8-byte little-endian uncompressed length followed by zlib stream
+    FILE *fi = fopen(src_path, "rb");
+    if (!fi) return NO;
     uint64_t raw_len = 0;
-    memcpy(&raw_len, zb, 8);
-    if (raw_len == 0 || raw_len > 32 * 1024 * 1024) return NO;
-    NSMutableData *raw = [NSMutableData dataWithLength:(NSUInteger)raw_len];
-    if (!raw) return NO;
-    uLongf dest_len = (uLongf)raw_len;
-    int rc = uncompress((Bytef *)raw.mutableBytes, &dest_len, zb + 8, (uLong)(z.length - 8));
-    if (rc != Z_OK || dest_len != raw_len) return NO;
-    if (![raw writeToFile:[NSString stringWithUTF8String:dst_path] atomically:NO]) return NO;
+    if (fread(&raw_len, 1, 8, fi) != 8 || raw_len == 0 || raw_len > 32ULL * 1024ULL * 1024ULL) {
+        fclose(fi);
+        return NO;
+    }
+    int fd = open(dst_path, O_WRONLY | O_CREAT | O_TRUNC, mode);
+    if (fd < 0) {
+        fclose(fi);
+        return NO;
+    }
+    static uint8_t inbuf[32768];
+    static uint8_t outbuf[32768];
+    z_stream strm;
+    memset(&strm, 0, sizeof(strm));
+    if (inflateInit(&strm) != Z_OK) {
+        close(fd);
+        fclose(fi);
+        return NO;
+    }
+    size_t total = 0;
+    int rc = Z_OK;
+    while (rc != Z_STREAM_END) {
+        size_t nr = fread(inbuf, 1, sizeof(inbuf), fi);
+        if (nr == 0) {
+            rc = Z_DATA_ERROR;
+            break;
+        }
+        strm.next_in = inbuf;
+        strm.avail_in = (uInt)nr;
+        do {
+            strm.next_out = outbuf;
+            strm.avail_out = sizeof(outbuf);
+            rc = inflate(&strm, Z_NO_FLUSH);
+            if (rc != Z_OK && rc != Z_STREAM_END && rc != Z_BUF_ERROR) break;
+            size_t have = sizeof(outbuf) - strm.avail_out;
+            if (have > 0) {
+                if (write(fd, outbuf, have) != (ssize_t)have) {
+                    rc = Z_ERRNO;
+                    break;
+                }
+                total += have;
+            }
+        } while (strm.avail_out == 0 && rc == Z_OK);
+        if (rc != Z_OK && rc != Z_STREAM_END) break;
+    }
+    inflateEnd(&strm);
+    close(fd);
+    fclose(fi);
+    if (rc != Z_STREAM_END || total != (size_t)raw_len) {
+        unlink(dst_path);
+        return NO;
+    }
     chown(dst_path, uid, gid);
     chmod(dst_path, mode);
-    if (out_sz) *out_sz = (size_t)dest_len;
+    if (out_sz) *out_sz = total;
     return YES;
 }
 
@@ -586,6 +628,98 @@ struct DFGpuCmd {
 struct DFGpuSubmitHeader {
     uint32_t magic, target_sid, cmd_count, flags;
 };
+struct DFGpuQuadIn {
+    uint32_t kind, flags, src_sid, reserved;
+    uint16_t sc_x0, sc_y0, sc_x1, sc_y1;
+    float pos[8];
+    float ubo[16];
+};
+struct DFGpuQuadBatchHeader {
+    uint32_t magic, target_sid, quad_count, flags, clear_argb;
+    uint16_t dirty_x0, dirty_y0, dirty_x1, dirty_y1;
+};
+
+static int run_gputest2(int nquads)
+{
+    if (nquads < 1) nquads = 100;
+    if (nquads > 128) nquads = 128;
+    void *h = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_LAZY);
+    if (!h) { fprintf(stdout, "gputest2: dlopen IOKit failed\n"); return 1; }
+    fn_IOServiceMatching pMatch = (fn_IOServiceMatching)dlsym(h, "IOServiceMatching");
+    fn_IOServiceGetMatchingService pGet = (fn_IOServiceGetMatchingService)dlsym(h, "IOServiceGetMatchingService");
+    fn_IOServiceOpen pOpen = (fn_IOServiceOpen)dlsym(h, "IOServiceOpen");
+    fn_IOServiceClose pClose = (fn_IOServiceClose)dlsym(h, "IOServiceClose");
+    fn_IOConnectCallMethod pCall = (fn_IOConnectCallMethod)dlsym(h, "IOConnectCallMethod");
+    fn_IOObjectRelease pRel = (fn_IOObjectRelease)dlsym(h, "IOObjectRelease");
+    uint32_t svc = pGet(0, pMatch("IOAcceleratorES"));
+    if (!svc) { fprintf(stdout, "gputest2: IOAcceleratorES not found\n"); return 2; }
+    uint32_t conn = 0;
+    kern_return_t kr = pOpen(svc, mach_task_self(), 0, &conn);
+    pRel(svc);
+    if (kr != KERN_SUCCESS) { fprintf(stdout, "gputest2: IOServiceOpen err 0x%x\n", kr); return 3; }
+
+    size_t sz = sizeof(struct DFGpuQuadBatchHeader) + (size_t)nquads * sizeof(struct DFGpuQuadIn);
+    uint8_t *buf = (uint8_t *)calloc(1, sz);
+    struct DFGpuQuadBatchHeader *hdr = (struct DFGpuQuadBatchHeader *)buf;
+    struct DFGpuQuadIn *qs = (struct DFGpuQuadIn *)(buf + sizeof(*hdr));
+    hdr->magic = 0x44464732U; /* "DFG2" */
+    hdr->target_sid = 0;      /* direct to 1080x2400 LCD FB */
+    hdr->quad_count = (uint32_t)nquads;
+    hdr->flags = 1U;          /* bit0 = preserve_dst (preload existing UI!) */
+    hdr->dirty_x0 = 40; hdr->dirty_y0 = 180; hdr->dirty_x1 = 1039; hdr->dirty_y1 = 1179;
+
+    /* 10x10 grid of alternating solid rounded cards + bilinear textured rounded icons */
+    for (int i = 0; i < nquads; i++) {
+        int col = i % 10, row = i / 10;
+        float x0 = 50.0f + (float)col * 98.0f;
+        float y0 = 190.0f + (float)row * 98.0f;
+        float x1 = x0 + 88.0f, y1 = y0 + 88.0f;
+        float cx = 0.5f * (x0 + x1), cy = 0.5f * (y0 + y1);
+        float r = 20.0f;
+        float hx = 0.5f * (x1 - x0) - r, hy = 0.5f * (y1 - y0) - r;
+        struct DFGpuQuadIn *q = &qs[i];
+        q->sc_x0 = 40; q->sc_y0 = 180; q->sc_x1 = 1039; q->sc_y1 = 1179;
+        q->pos[0] = x0; q->pos[1] = y0;
+        q->pos[2] = x1; q->pos[3] = y0;
+        q->pos[4] = x0; q->pos[5] = y1;
+        q->pos[6] = x1; q->pos[7] = y1;
+        if ((i & 1) == 0) {
+            /* Solid premultiplied rounded rect (alpha = 0.85) */
+            q->kind = 0; q->flags = 1; /* blend_over */
+            float a = 0.85f;
+            float cr = ((col * 25) % 255) / 255.0f;
+            float cg = ((row * 25) % 255) / 255.0f;
+            float cb = 0.90f;
+            q->ubo[0] = cr * a; q->ubo[1] = cg * a; q->ubo[2] = cb * a; q->ubo[3] = a;
+            q->ubo[4] = cx; q->ubo[5] = cy; q->ubo[6] = hx; q->ubo[7] = hy;
+            q->ubo[8] = r;  q->ubo[9] = 1.0f;
+        } else {
+            /* Textured bilinear rounded icon sampling built-in wallpaper */
+            q->kind = 1; q->flags = 1; /* blend_over + bilinear */
+            q->src_sid = 0xFFFFFFFFU;  /* DF_GPU_SID_WALL */
+            float m00 = 1.0f / (x1 - x0), m11 = 1.0f / (y1 - y0);
+            q->ubo[0] = m00; q->ubo[1] = 0.0f; q->ubo[2] = -x0 * m00; q->ubo[3] = 0.0f;
+            q->ubo[4] = m11; q->ubo[5] = -y0 * m11; q->ubo[6] = r; q->ubo[7] = 1.0f;
+            q->ubo[8] = 1.0f; q->ubo[9] = 1.0f; q->ubo[10] = 1.0f; q->ubo[11] = 1.0f;
+            q->ubo[12] = cx; q->ubo[13] = cy; q->ubo[14] = hx; q->ubo[15] = hy;
+        }
+    }
+    uint64_t res[4] = {0};
+    uint32_t rcnt = 4;
+    uint64_t t0 = mach_absolute_time();
+    kr = pCall(conn, 0x104, NULL, 0, buf, sz, res, &rcnt, NULL, NULL);
+    uint64_t t1 = mach_absolute_time();
+    mach_timebase_info_data_t tb = {1, 1};
+    mach_timebase_info(&tb);
+    uint64_t us = ((t1 - t0) * tb.numer / tb.denom) / 1000ULL;
+    fprintf(stdout, "gputest2: G2 %d quads -> kr=0x%x done=%llu tiler=%llu us frag=%llu us rc=%lld total=%llu us\n",
+            nquads, kr, (unsigned long long)res[0], (unsigned long long)res[1],
+            (unsigned long long)res[2], (long long)res[3], (unsigned long long)us);
+    free(buf);
+    pClose(conn);
+    fflush(stdout);
+    return kr == KERN_SUCCESS ? 0 : 4;
+}
 
 static int run_gputest(int draw_rects)
 {
@@ -678,6 +812,10 @@ int main(int argc, char **argv)
         if (argc > 1 && !strcmp(argv[1], "gputest")) {
             int draw = (argc > 2 && !strcmp(argv[2], "info")) ? 0 : 1;
             return run_gputest(draw);
+        }
+        if (argc > 1 && !strcmp(argv[1], "gputest2")) {
+            int n = (argc > 2) ? atoi(argv[2]) : 100;
+            return run_gputest2(n);
         }
         if (argc > 1 && !strcmp(argv[1], "batt")) {
             return run_batt();

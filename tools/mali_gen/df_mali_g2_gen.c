@@ -189,21 +189,16 @@ pack_rsd_pair(unsigned off, const struct compiled_fs *fs, int blend_over)
       if (blend_over) {
          struct pan_blend_equation eq = {
             .blend_enable = true,
-            .rgb_func = BLEND_FUNC_ADD,
-            .rgb_src_factor = BLEND_FACTOR_ZERO,
-            .rgb_invert_src_factor = true,         /* ONE */
-            .rgb_dst_factor = BLEND_FACTOR_SRC_ALPHA,
-            .rgb_invert_dst_factor = true,         /* ONE_MINUS_SRC_ALPHA */
-            .alpha_func = BLEND_FUNC_ADD,
-            .alpha_src_factor = BLEND_FACTOR_ZERO,
-            .alpha_invert_src_factor = true,       /* ONE */
-            .alpha_dst_factor = BLEND_FACTOR_SRC_ALPHA,
-            .alpha_invert_dst_factor = true,       /* ONE_MINUS_SRC_ALPHA */
+            .rgb_func = PIPE_BLEND_ADD,
+            .rgb_src_factor = PIPE_BLENDFACTOR_ONE,
+            .rgb_dst_factor = PIPE_BLENDFACTOR_INV_SRC_ALPHA,
+            .alpha_func = PIPE_BLEND_ADD,
+            .alpha_src_factor = PIPE_BLENDFACTOR_ONE,
+            .alpha_dst_factor = PIPE_BLENDFACTOR_INV_SRC_ALPHA,
             .color_mask = 0xf,
          };
          cfg.internal.mode = MALI_BLEND_MODE_FIXED_FUNCTION;
-         bool ok = pan_blend_to_fixed_function_equation(eq, &cfg.equation);
-         assert(ok);
+         pan_blend_to_fixed_function_equation(eq, &cfg.equation);
       } else {
          cfg.internal.mode = MALI_BLEND_MODE_OPAQUE;
          cfg.equation.rgb.a = MALI_BLEND_OPERAND_A_SRC;
@@ -390,34 +385,32 @@ main(int argc, char **argv)
    pan_pack(g2_blob + G2_OFF_TLS, LOCAL_STORAGE, cfg) {
    }
 
-   /* Pack a canonical 4-vertex TRIANGLE_STRIP BIFROST_TILER_JOB template + measure exact offsets */
-   const unsigned tiler_job_sz = pan_size(BIFROST_TILER_JOB);
-   const unsigned tiler_draw_off = pan_section_offset(BIFROST_TILER_JOB, DRAW);
-   const unsigned tiler_tctx_off = pan_section_offset(BIFROST_TILER_JOB, TILER);
-   const unsigned tiler_hdr_off  = pan_section_offset(BIFROST_TILER_JOB, HEADER);
+   /* Pack a canonical 4-vertex TRIANGLE_STRIP TILER_JOB template + measure exact offsets */
+   const unsigned tiler_job_sz = pan_size(TILER_JOB);
+   const unsigned tiler_draw_off = pan_section_offset(TILER_JOB, DRAW);
+   const unsigned tiler_tctx_off = pan_section_offset(TILER_JOB, TILER);
+   const unsigned tiler_hdr_off  = pan_section_offset(TILER_JOB, HEADER);
    assert(G2_OFF_TILER_TMPL + tiler_job_sz <= G2_OFF_SHADERS);
 
-   pan_section_pack(g2_blob + G2_OFF_TILER_TMPL, BIFROST_TILER_JOB, HEADER, cfg) {
+   pan_section_pack(g2_blob + G2_OFF_TILER_TMPL, TILER_JOB, HEADER, cfg) {
       cfg.type = MALI_JOB_TYPE_TILER;
       cfg.index = 1;
-      cfg.is_64b = true;
    }
-   pan_section_pack(g2_blob + G2_OFF_TILER_TMPL, BIFROST_TILER_JOB, INVOCATION, cfg) {
+   pan_section_pack(g2_blob + G2_OFF_TILER_TMPL, TILER_JOB, INVOCATION, cfg) {
       panfrost_pack_work_groups_compute(&cfg, 1, 4, 1, 1, 1, 1, true, false);
    }
-   pan_section_pack(g2_blob + G2_OFF_TILER_TMPL, BIFROST_TILER_JOB, PRIMITIVE, cfg) {
+   pan_section_pack(g2_blob + G2_OFF_TILER_TMPL, TILER_JOB, PRIMITIVE, cfg) {
       cfg.draw_mode = MALI_DRAW_MODE_TRIANGLE_STRIP;
       cfg.index_count = 4;
       cfg.job_task_split = 6;
    }
-   pan_section_pack(g2_blob + G2_OFF_TILER_TMPL, BIFROST_TILER_JOB, PRIMITIVE_SIZE, cfg) {
+   pan_section_pack(g2_blob + G2_OFF_TILER_TMPL, TILER_JOB, PRIMITIVE_SIZE, cfg) {
       cfg.constant = 1.0f;
    }
-   pan_section_pack(g2_blob + G2_OFF_TILER_TMPL, BIFROST_TILER_JOB, DRAW, cfg) {
+   pan_section_pack(g2_blob + G2_OFF_TILER_TMPL, TILER_JOB, DRAW, cfg) {
       cfg.thread_storage = G2_BLOB_VA + G2_OFF_TLS;
       cfg.state = G2_BLOB_VA + G2_OFF_RSD_SOLID_BLD;
       cfg.four_components_per_vertex = true;
-      cfg.draw_descriptor_is_64b = true;
       cfg.front_face_ccw = true;
       cfg.cull_front_face = false;
       cfg.cull_back_face = false;
@@ -476,7 +469,6 @@ main(int argc, char **argv)
          cfg.fb_height = H;
          cfg.heap = WORK_VA + OFF_THP;
          cfg.polygon_list = HEAP_VA;
-         cfg.polygon_list_body = HEAP_VA + 0x400;
          cfg.sample_pattern = MALI_SAMPLE_PATTERN_SINGLE_SAMPLED;
       }
 
@@ -530,13 +522,12 @@ main(int argc, char **argv)
          p0[i] = ((uint32_t *)q0_ubo)[fs_solid.info.push.words[i].offset / 4];
 
       memcpy(wm + OFF_TJ0, g2_blob + G2_OFF_TILER_TMPL, tiler_job_sz);
-      pan_section_pack(wm + OFF_TJ0, BIFROST_TILER_JOB, HEADER, cfg) {
+      pan_section_pack(wm + OFF_TJ0, TILER_JOB, HEADER, cfg) {
          cfg.type = MALI_JOB_TYPE_TILER;
          cfg.index = 1;
-         cfg.is_64b = true;
          cfg.next = WORK_VA + OFF_TJ1;
       }
-      pan_section_pack(wm + OFF_TJ0, BIFROST_TILER_JOB, DRAW, cfg) {
+      pan_section_pack(wm + OFF_TJ0, TILER_JOB, DRAW, cfg) {
          cfg.thread_storage = G2_BLOB_VA + G2_OFF_TLS;
          cfg.state = G2_BLOB_VA + G2_OFF_RSD_SOLID_BLD;
          cfg.position = WORK_VA + OFF_POS0;
@@ -544,11 +535,10 @@ main(int argc, char **argv)
          cfg.uniform_buffers = WORK_VA + OFF_UD0;
          cfg.push_uniforms = WORK_VA + OFF_PUSH0;
          cfg.four_components_per_vertex = true;
-         cfg.draw_descriptor_is_64b = true;
          cfg.front_face_ccw = true;
          cfg.clean_fragment_write = true;
       }
-      pan_section_pack(wm + OFF_TJ0, BIFROST_TILER_JOB, TILER, cfg) {
+      pan_section_pack(wm + OFF_TJ0, TILER_JOB, TILER, cfg) {
          cfg.address = WORK_VA + OFF_TCTX;
       }
 
@@ -583,13 +573,12 @@ main(int argc, char **argv)
       }
 
       memcpy(wm + OFF_TJ1, g2_blob + G2_OFF_TILER_TMPL, tiler_job_sz);
-      pan_section_pack(wm + OFF_TJ1, BIFROST_TILER_JOB, HEADER, cfg) {
+      pan_section_pack(wm + OFF_TJ1, TILER_JOB, HEADER, cfg) {
          cfg.type = MALI_JOB_TYPE_TILER;
          cfg.index = 2;
-         cfg.is_64b = true;
          cfg.next = 0;
       }
-      pan_section_pack(wm + OFF_TJ1, BIFROST_TILER_JOB, DRAW, cfg) {
+      pan_section_pack(wm + OFF_TJ1, TILER_JOB, DRAW, cfg) {
          cfg.thread_storage = G2_BLOB_VA + G2_OFF_TLS;
          cfg.state = G2_BLOB_VA + G2_OFF_RSD_TEX_BLD;
          cfg.position = WORK_VA + OFF_POS1;
@@ -599,11 +588,10 @@ main(int argc, char **argv)
          cfg.uniform_buffers = WORK_VA + OFF_UD1;
          cfg.push_uniforms = WORK_VA + OFF_PUSH1;
          cfg.four_components_per_vertex = true;
-         cfg.draw_descriptor_is_64b = true;
          cfg.front_face_ccw = true;
          cfg.clean_fragment_write = true;
       }
-      pan_section_pack(wm + OFF_TJ1, BIFROST_TILER_JOB, TILER, cfg) {
+      pan_section_pack(wm + OFF_TJ1, TILER_JOB, TILER, cfg) {
          cfg.address = WORK_VA + OFF_TCTX;
       }
 

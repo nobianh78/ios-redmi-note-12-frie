@@ -540,10 +540,13 @@ df_mali_frag(void)
  * G1 hardware rect/raw-job submission from DFIOAcceleratorUC.
  */
 extern const uint32_t df_wall_px[];
-#define DFM_PT_BYTES      0x80000u                      /* 512 KB = 128 x 4 KB page tables */
+#define DFM_PT_BYTES      0x100000u                     /* 1 MB = 256 x 4 KB page tables */
 #define DFM_MAX_SURFS     64u
-#define DFM_DYN_VA_BASE   0x100000000ULL                /* 4 GB mark (inside 35-bit 32 GB VA) */
-#define DFM_DYN_SLOT_SH   25u                           /* 32 MB VA stride per surface slot */
+#define DFM_DYN_VA_BASE   0x100000000ULL                /* 4 GB mark: IOSurface slots 1..63 (32 MB/slot) */
+#define DFM_DYN_SLOT_SH   25u                           /* 32 MB VA stride per IOSurface slot */
+#define DFM_USER_MAX_SLOTS 64u
+#define DFM_USER_VA_BASE  0x200000000ULL                /* 8 GB mark: scratch user-VA slots 0..63 (16 MB/slot) */
+#define DFM_USER_SLOT_SH  24u                           /* 16 MB VA stride per user-VA slot */
 
 static uint8_t dfm_pt[DFM_PT_BYTES] __attribute__((aligned(0x4000)));
 static uint8_t dfm_g2_blob_k[0x4000] __attribute__((aligned(0x4000)));
@@ -1195,16 +1198,67 @@ df_mali_submit_raw(uint64_t job_va, uint32_t slot, uint32_t *out_raw)
 	return (rc == 0 && (raw & done_bit) && !(raw & fail_bit)) ? 0 : -2;
 }
 
+int df_mali_map_user_pages(uint32_t slot, const uint64_t *pas, uint32_t npages, uint64_t *out_gpu_va);
+int
+df_mali_map_user_pages(uint32_t slot, const uint64_t *pas, uint32_t npages, uint64_t *out_gpu_va)
+{
+	if (!pas || !out_gpu_va || slot >= DFM_USER_MAX_SLOTS || npages == 0 ||
+	    npages > (1u << (DFM_USER_SLOT_SH - 12u)) || dfm_ensure_as0_ready() != 0) {
+		return -1;
+	}
+	uint64_t gpu_va = DFM_USER_VA_BASE + ((uint64_t)slot << DFM_USER_SLOT_SH);
+	for (uint32_t i = 0; i < npages; i++) {
+		if (!pas[i] || dfm_map4k(gpu_va + ((uint64_t)i << 12), pas[i]) != 0) {
+			return -2;
+		}
+	}
+	*out_gpu_va = gpu_va;
+	return 0;
+}
+
+void df_mali_unmap_user_pages(uint32_t slot, uint32_t npages);
+void
+df_mali_unmap_user_pages(uint32_t slot, uint32_t npages)
+{
+	if (slot >= DFM_USER_MAX_SLOTS || npages == 0 || !dfm_gpu) {
+		return;
+	}
+	uint64_t gpu_va = DFM_USER_VA_BASE + ((uint64_t)slot << DFM_USER_SLOT_SH);
+	uint64_t *l1 = (uint64_t *)dfm_pt;
+	for (uint32_t i = 0; i < npages; i++) {
+		uint64_t va = gpu_va + ((uint64_t)i << 12);
+		uint64_t e1 = l1[va >> 30];
+		if ((e1 & 3) != 3) continue;
+		uint64_t *l2 = (uint64_t *)(dfm_pt + ((e1 & 0x0000fffffffff000ULL) - dfm_pt_pa));
+		uint64_t e2 = l2[(va >> 21) & 511];
+		if ((e2 & 3) != 3) continue;
+		uint64_t *l3 = (uint64_t *)(dfm_pt + ((e2 & 0x0000fffffffff000ULL) - dfm_pt_pa));
+		l3[(va >> 12) & 511] = 0;
+	}
+}
+
+int df_mali_flush_pt(void);
+int
+df_mali_flush_pt(void)
+{
+	if (!dfm_gpu || !dfm_powered) {
+		return -1;
+	}
+	dfm_clean(dfm_pt, dfm_pt_used);
+	return dfm_as_cmd(4 /* FLUSH_PT */);
+}
+
 /* ---------------- G2: Bifrost v7 Batched Tiler + Fragment 2D/2.5D Quad Pipeline ---------------- */
 
 /* Must match DFGpuQuadResolved in xnu/df_mfb.cpp (pure integer IEEE-754 float bits, no kernel FP) */
 struct df_mali_quad_desc {
 	uint32_t kind;        /* 0=SOLID, 1=TEX, 2=BLUR */
-	uint32_t flags;       /* bit0=blend_over, bit1=nearest */
+	uint32_t flags;       /* bits[1:0]=blend(0=OPQ,1=BLD,2=ADD), bit2=nearest */
 	uint64_t src_gpu_va;  /* GPU VA of texture pixels (kind != 0) */
 	uint32_t src_w;
 	uint32_t src_h;
 	uint32_t src_bpr;
+	uint32_t src_fmt;     /* 0=BGRA8888, 1=BGRX8888, 2=A8->AAAA, 3=L8->LLL1 */
 	uint16_t sc_x0, sc_y0, sc_x1, sc_y1; /* inclusive scissor rect */
 	uint32_t pos_f32[8];  /* 4 screen-space (x,y) pairs (TRIANGLE_STRIP) as IEEE-754 uint32 */
 	uint32_t ubo_f32[16]; /* 64B shader uniform block as IEEE-754 uint32 */
@@ -1258,7 +1312,7 @@ df_mali_submit_quads(uint64_t target_gpu_va, uint32_t fb_w, uint32_t fb_h,
 	uint8_t *wm = dfm_g2_work;
 	unsigned work_used = 0x1000u + count * 512u;
 	for (unsigned i = 0; i < 0x1000u; i++) wm[i] = 0;
-	for (unsigned i = 0; i < 0x4000u; i++) dfm_g2_heap[i] = 0; /* clear polygon list header */
+	for (unsigned i = 0; i < 0x10000u; i++) dfm_g2_heap[i] = 0; /* clear full 64 KB polygon list */
 
 	/* 1. TILER_HEAP (+0x400) & TILER_CONTEXT (+0x300) */
 	uint32_t *theap = (uint32_t *)(wm + 0x400);
@@ -1359,31 +1413,36 @@ df_mali_submit_quads(uint64_t target_gpu_va, uint32_t fb_w, uint32_t fb_h,
 		uint64_t rsd_va = DF_G2_RSD_SOLID_BLD;
 		const uint16_t *poff = df_g2_push_off_SOLID;
 		unsigned pcnt = DF_G2_PUSH_CNT_SOLID;
-		int blend = (q->flags & 1u) ? 1 : 0;
+		uint32_t bmode = q->flags & 3u; /* 0=OPQ, 1=BLD(SrcOver), 2=ADD(Src+Dst) */
 		if (q->kind == 1u) {
-			rsd_va = blend ? DF_G2_RSD_TEX_BLD : DF_G2_RSD_TEX_OPQ;
+			rsd_va = (bmode == 0u) ? DF_G2_RSD_TEX_OPQ :
+			         (bmode == 2u) ? DF_G2_RSD_TEX_ADD : DF_G2_RSD_TEX_BLD;
 			poff = df_g2_push_off_TEX;
 			pcnt = DF_G2_PUSH_CNT_TEX;
 		} else if (q->kind == 2u) {
-			rsd_va = blend ? DF_G2_RSD_BLUR_BLD : DF_G2_RSD_BLUR_OPQ;
+			rsd_va = (bmode == 0u) ? DF_G2_RSD_BLUR_OPQ : DF_G2_RSD_BLUR_BLD;
 			poff = df_g2_push_off_BLUR;
 			pcnt = DF_G2_PUSH_CNT_BLUR;
 		} else {
-			rsd_va = blend ? DF_G2_RSD_SOLID_BLD : DF_G2_RSD_SOLID_OPQ;
+			rsd_va = (bmode == 0u) ? DF_G2_RSD_SOLID_OPQ :
+			         (bmode == 2u) ? DF_G2_RSD_SOLID_ADD : DF_G2_RSD_SOLID_BLD;
 		}
 		for (unsigned p = 0; p < pcnt; p++) {
 			unsigned wi = poff[p] >> 2;
 			push[p] = (wi < 16u) ? q->ubo_f32[wi] : 0u;
 		}
 
+		/* Valid 8-byte UNIFORM_BUFFER descriptor (+0x1D0) required because RSD.uniform_buffer_count == 1 */
+		dfm_put64(qb, 0x1D0, ((qva + 0x140ULL) << DF_G2_UBO_PTR_LSHIFT) | DF_G2_UBO_ENTRIES4_BASE);
+
 		/* DRAW descriptor inside TILER_JOB (+DF_G2_TILER_DRAW_OFF = +128) */
 		uint8_t *draw = qb + DF_G2_TILER_DRAW_OFF;
-		dfm_put64(draw, 16,  qva + 0x100ULL); /* position */
-		dfm_put64(draw, 24,  0ULL);           /* uniform_buffers (100% FAU push) */
-		dfm_put64(draw, 48,  qva + 0x140ULL); /* push_uniforms */
-		dfm_put64(draw, 56,  rsd_va);         /* state (RSD + BLEND) */
-		dfm_put64(draw, 96,  qva + 0x180ULL); /* viewport */
-		dfm_put64(draw, 112, DF_G2_TLS);      /* thread_storage */
+		dfm_put64(draw, DF_G2_DRAW_OFF_POS,  qva + 0x100ULL); /* position */
+		dfm_put64(draw, DF_G2_DRAW_OFF_UBO,  qva + 0x1D0ULL); /* uniform_buffers (valid entries=4) */
+		dfm_put64(draw, DF_G2_DRAW_OFF_PUSH, qva + 0x140ULL); /* push_uniforms */
+		dfm_put64(draw, DF_G2_DRAW_OFF_RSD,  rsd_va);         /* state (RSD + BLEND) */
+		dfm_put64(draw, DF_G2_DRAW_OFF_VP,   qva + 0x180ULL); /* viewport */
+		dfm_put64(draw, DF_G2_DRAW_OFF_TLS,  DF_G2_TLS);      /* thread_storage */
 
 		if (q->kind != 0u && q->src_gpu_va && q->src_w > 0 && q->src_h > 0) {
 			uint32_t *srf = (uint32_t *)(qb + 0x1C0);
@@ -1391,17 +1450,18 @@ df_mali_submit_quads(uint64_t target_gpu_va, uint32_t fb_w, uint32_t fb_h,
 			srf[2] = q->src_bpr;
 			srf[3] = q->src_bpr * q->src_h;
 
+			uint32_t fmt_idx = (q->src_fmt < 4u) ? q->src_fmt : 0u;
 			uint32_t *tex = (uint32_t *)(qb + 0x1A0);
-			tex[0] = df_g2_tex_tmpl[0];
+			tex[0] = df_g2_tex_tmpls[fmt_idx][0];
 			tex[1] = (q->src_w - 1u) | ((q->src_h - 1u) << 16);
-			tex[2] = df_g2_tex_tmpl[2];
+			tex[2] = df_g2_tex_tmpls[fmt_idx][2];
 			dfm_put64((uint8_t *)tex, 16, qva + 0x1C0ULL);
 
-			dfm_put64(draw, 32, qva + 0x1A0ULL);
-			dfm_put64(draw, 40, (q->flags & 2u) ? DF_G2_SAMP_NEAREST : DF_G2_SAMP_LINEAR);
+			dfm_put64(draw, DF_G2_DRAW_OFF_TEX,  qva + 0x1A0ULL);
+			dfm_put64(draw, DF_G2_DRAW_OFF_SAMP, (q->flags & 4u) ? DF_G2_SAMP_NEAREST : DF_G2_SAMP_LINEAR);
 		} else {
-			dfm_put64(draw, 32, 0ULL);
-			dfm_put64(draw, 40, 0ULL);
+			dfm_put64(draw, DF_G2_DRAW_OFF_TEX,  0ULL);
+			dfm_put64(draw, DF_G2_DRAW_OFF_SAMP, 0ULL);
 		}
 	}
 
@@ -1450,7 +1510,7 @@ df_mali_submit_quads(uint64_t target_gpu_va, uint32_t fb_w, uint32_t fb_h,
 		}
 	}
 	dfm_clean(wm, work_used);
-	dfm_clean(dfm_g2_heap, 0x4000u);
+	dfm_clean(dfm_g2_heap, 0x10000u);
 
 	/* 5. Run JS1 TILER chain */
 	uint64_t t0 = mach_absolute_time();
@@ -1503,8 +1563,11 @@ df_mali_submit_quads(uint64_t target_gpu_va, uint32_t fb_w, uint32_t fb_h,
 	int ok_f = (rc_f == 0) && (raw_f & 1u) && !(raw_f & (1u << 16)) && (fj[0] == 1u);
 	dfm_g2_batches++;
 	if (!ok_f || dfm_g2_batches <= 8) {
-		printf("mali: G2 batch #%u %s quads=%u tiler=%u us frag=%u us raw_f=0x%x exc_f=0x%x irq=%u\n",
-		    dfm_g2_batches, ok_f ? "ok" : "FAIL", count, t_us, f_us, raw_f, fj[0], dfm_irq_cnt);
+		printf("mali: G2 batch #%u %s quads=%u tiler=%u us frag=%u us raw_f=0x%x exc_f=0x%x irq=%u js0=0x%x mmu=0x%x fault=0x%x @0x%x%08x\n",
+		    dfm_g2_batches, ok_f ? "ok" : "FAIL", count, t_us, f_us, raw_f, fj[0], dfm_irq_cnt,
+		    dfm_r(dfm_gpu, JS0 + JS_STATUS), dfm_r(dfm_gpu, MMU_IRQ_RAWSTAT),
+		    dfm_r(dfm_gpu, AS0 + AS_FAULTSTATUS), dfm_r(dfm_gpu, AS0 + AS_FAULTADDR_HI),
+		    dfm_r(dfm_gpu, AS0 + AS_FAULTADDR_LO));
 	}
 	return ok_f ? 0 : -11;
 }

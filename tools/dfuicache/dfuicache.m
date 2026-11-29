@@ -13,6 +13,7 @@
 #include <mach/mach_time.h>
 #include <mach/arm/thread_status.h>
 #include <mach-o/dyld_images.h>
+#include <notify.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -629,13 +630,17 @@ struct DFGpuSubmitHeader {
     uint32_t magic, target_sid, cmd_count, flags;
 };
 struct DFGpuQuadIn {
-    uint32_t kind, flags, src_sid, reserved;
+    uint32_t kind, flags, src_sid, src_fmt;
+    uint64_t src_user_va;
+    uint32_t src_w, src_h, src_bpr, reserved;
     uint16_t sc_x0, sc_y0, sc_x1, sc_y1;
     float pos[8];
     float ubo[16];
 };
 struct DFGpuQuadBatchHeader {
     uint32_t magic, target_sid, quad_count, flags, clear_argb;
+    uint32_t dst_w, dst_h, dst_bpr;
+    uint64_t dst_user_va;
     uint16_t dirty_x0, dirty_y0, dirty_x1, dirty_y1;
 };
 
@@ -802,11 +807,106 @@ static int run_batt(void)
     return 0;
 }
 
+static void run_battery_bridge_loop(void)
+{
+    void *h = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_LAZY);
+    if (!h) return;
+    fn_IOServiceMatching pMatch = (fn_IOServiceMatching)dlsym(h, "IOServiceMatching");
+    fn_IOServiceGetMatchingService pGet = (fn_IOServiceGetMatchingService)dlsym(h, "IOServiceGetMatchingService");
+    fn_IORegistryEntryCreateCFProperties pProps = (fn_IORegistryEntryCreateCFProperties)dlsym(h, "IORegistryEntryCreateCFProperties");
+    fn_IOObjectRelease pRel = (fn_IOObjectRelease)dlsym(h, "IOObjectRelease");
+    if (!pMatch || !pGet || !pProps || !pRel) return;
+
+    int tok_tr = 0, tok_pct = 0, tok_plug = 0;
+    notify_register_check("com.apple.system.powersources.timeremaining", &tok_tr);
+    notify_register_check("com.apple.system.powersources.percent", &tok_pct);
+    notify_register_check("com.apple.springboard.pluggedin", &tok_plug);
+
+    int last_pct = -1, last_chg = -1, last_ext = -1, last_full = -1;
+    int ticks = 0;
+    for (;;) {
+        @autoreleasepool {
+            uint32_t svc = pGet(0, pMatch("IOPMPowerSource"));
+            if (svc) {
+                CFMutableDictionaryRef cf = NULL;
+                kern_return_t kr = pProps(svc, &cf, kCFAllocatorDefault, 0);
+                pRel(svc);
+                if (kr == KERN_SUCCESS && cf) {
+                    NSDictionary *d = CFBridgingRelease(cf);
+                    int pct  = [d[@"CurrentCapacity"] intValue];
+                    int chg  = [d[@"IsCharging"] boolValue] ? 1 : 0;
+                    int ext  = [d[@"ExternalConnected"] boolValue] ? 1 : 0;
+                    int full = [d[@"FullyCharged"] boolValue] ? 1 : 0;
+                    if (pct < 1) pct = 1;
+                    if (pct > 100) pct = 100;
+                    // Force republish on first 5 ticks (so SpringBoard catches it after launch) or any change
+                    if (ticks < 5 || pct != last_pct || chg != last_chg || ext != last_ext || full != last_full) {
+                        uint64_t tr_state = ((uint64_t)(pct & 0x7f) << 56) |
+                                            (chg ? (1ULL << 22) : 0ULL) |
+                                            (full ? (1ULL << 23) : 0ULL) |
+                                            (ext ? (1ULL << 24) : 0ULL) |
+                                            0x3fffffULL;
+                        notify_set_state(tok_tr, tr_state);
+                        notify_set_state(tok_pct, (uint64_t)pct);
+                        notify_set_state(tok_plug, (uint64_t)(ext ? 1 : 0));
+                        notify_post("com.apple.system.powersources.timeremaining");
+                        notify_post("com.apple.system.powersources.percent");
+                        notify_post("com.apple.system.powersources.source");
+                        if (ext != last_ext) {
+                            notify_post("com.apple.springboard.pluggedin");
+                        }
+                        if (ticks == 0 || pct != last_pct || chg != last_chg || ext != last_ext) {
+                            out([NSString stringWithFormat:@"battbridge: pct=%d%% chg=%d ext=%d full=%d", pct, chg, ext, full]);
+                        }
+                        last_pct = pct; last_chg = chg; last_ext = ext; last_full = full;
+                    }
+                }
+            }
+        }
+        ticks++;
+        sleep(ticks < 10 ? 5 : 4);
+    }
+}
+
+static int run_boot_all(void)
+{
+    run_seed();
+    // Wait briefly for lsd to become available, then verify all 50 apps are present
+    for (int tries = 0; tries < 25; tries++) {
+        @autoreleasepool {
+            LSApplicationWorkspace *ws = [LSApplicationWorkspace defaultWorkspace];
+            if (ws) {
+                NSArray *apps = [ws respondsToSelector:@selector(allInstalledApplications)] ?
+                    [ws allInstalledApplications] : [ws allApplications];
+                if (apps.count >= 45) {
+                    out([NSString stringWithFormat:@"dfuicache: boot fast-path ok (%lu apps already in LS)",
+                         (unsigned long)apps.count]);
+                    break;
+                }
+                if (tries >= 3) {
+                    out([NSString stringWithFormat:@"dfuicache: LS has %lu apps (<45), registering all apps...",
+                         (unsigned long)apps.count]);
+                    run_register(NO);
+                    break;
+                }
+            }
+        }
+        sleep(2);
+    }
+    // Stay resident as lightweight (<3 MB) notifyd battery/charging publisher for SpringBoard
+    run_battery_bridge_loop();
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     @autoreleasepool {
         if (argc > 1 && !strcmp(argv[1], "seed")) {
             run_seed();
+            return 0;
+        }
+        if (argc > 1 && !strcmp(argv[1], "battbridge")) {
+            run_battery_bridge_loop();
             return 0;
         }
         if (argc > 1 && !strcmp(argv[1], "gputest")) {
@@ -830,8 +930,7 @@ int main(int argc, char **argv)
             return run_sample((pid_t)atoi(argv[2]), iters);
         }
         if (argc > 1 && !strcmp(argv[1], "boot")) {
-            run_seed();
-            return run_register(NO);
+            return run_boot_all();
         }
         if (argc > 1 && !strcmp(argv[1], "list")) {
             LSApplicationWorkspace *ws = [LSApplicationWorkspace defaultWorkspace];

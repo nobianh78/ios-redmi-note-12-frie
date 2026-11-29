@@ -21,6 +21,7 @@ extern "C" volatile uint32_t *df_wdt;
 extern "C" int df_gui_active;
 extern "C" vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr,
                                             vm_size_t size);
+extern "C" vm_offset_t ml_static_ptovirt(vm_offset_t paddr);
 struct _vm_map;
 typedef struct _vm_map *vm_map_t;
 extern "C" vm_map_t get_task_map(task_t task);
@@ -91,6 +92,9 @@ extern "C" const uint32_t df_wall_px[DF_WALL_W * DF_WALL_H];
 extern "C" int df_mali_compose(const uint32_t *swfb);
 extern "C" int df_mali_map_surface(uint32_t sid, const void *kva, uint32_t alloc_size, uint64_t *out_gpu_va);
 extern "C" int df_mali_unmap_surface(uint32_t sid);
+extern "C" int df_mali_map_user_pages(uint32_t slot, const uint64_t *pas, uint32_t npages, uint64_t *out_gpu_va);
+extern "C" void df_mali_unmap_user_pages(uint32_t slot, uint32_t npages);
+extern "C" int df_mali_flush_pt(void);
 extern "C" int df_mali_fill_rect(uint64_t target_gpu_va, uint32_t fb_w, uint32_t fb_h,
     uint32_t fb_stride, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
     uint32_t argb, void *target_kva, uint32_t target_alloc_sz);
@@ -102,6 +106,7 @@ struct df_mali_quad_desc {
   uint32_t src_w;
   uint32_t src_h;
   uint32_t src_bpr;
+  uint32_t src_fmt;
   uint16_t sc_x0, sc_y0, sc_x1, sc_y1;
   uint32_t pos_f32[8];
   uint32_t ubo_f32[16];
@@ -150,15 +155,23 @@ struct DFGpuSubmitHeader {
   uint32_t flags;
 };
 
-/* G2 userspace quad batch structs (DFIOAcceleratorUC sel 0x104) */
-#define DF_GPU_G2_MAGIC     0x44464732U /* "DFG2" */
-#define DF_GPU_G2_MAX_QUADS 128U
-#define DF_GPU_SID_WALL     0xFFFFFFFFU /* built-in 544x1200 wallpaper @ 0x30000000 */
+/* G2/G4 userspace quad batch structs (DFIOAcceleratorUC sel 0x104) */
+#define DF_GPU_G2_MAGIC      0x44464732U /* "DFG2" */
+#define DF_GPU_G2_MAX_QUADS  128U
+#define DF_GPU_SID_WALL      0xFFFFFFFFU /* built-in 544x1200 wallpaper @ 0x30000000 */
+#define DF_GPU_SID_USER_VA   0xFFFFFFFEU /* caller user-space buffer pinned via fTask */
+#define DF_GPU_G2_MAX_PIN    64U
+#define DF_GPU_G2_MAX_PAGES  4096U       /* 16 MB max single surface */
 
 struct DFGpuQuadIn {
   uint32_t kind;        /* 0=SOLID, 1=TEX, 2=BLUR */
-  uint32_t flags;       /* bit0=blend_over, bit1=nearest */
-  uint32_t src_sid;     /* 0, 1..63 IOSurface, or DF_GPU_SID_WALL */
+  uint32_t flags;       /* bits[1:0]=blend(0=OPQ,1=BLD,2=ADD), bit2=nearest */
+  uint32_t src_sid;     /* 0, 1..63 IOSurface, DF_GPU_SID_WALL, or DF_GPU_SID_USER_VA */
+  uint32_t src_fmt;     /* 0=BGRA8888, 1=BGRX8888, 2=A8->AAAA, 3=L8->LLL1 */
+  uint64_t src_user_va; /* valid when src_sid == DF_GPU_SID_USER_VA */
+  uint32_t src_w;
+  uint32_t src_h;
+  uint32_t src_bpr;     /* 64-byte aligned row stride */
   uint32_t reserved;
   uint16_t sc_x0, sc_y0, sc_x1, sc_y1;
   uint32_t pos_f32[8];  /* 4 (x,y) screen coords (TRIANGLE_STRIP) */
@@ -167,14 +180,20 @@ struct DFGpuQuadIn {
 
 struct DFGpuQuadBatchHeader {
   uint32_t magic;       /* DF_GPU_G2_MAGIC */
-  uint32_t target_sid;  /* 0 = LCD FB, 1..63 = IOSurface */
+  uint32_t target_sid;  /* 0=LCD FB, 1..63=IOSurface, or DF_GPU_SID_USER_VA */
   uint32_t quad_count;  /* 1..128 */
   uint32_t flags;       /* bit0=preserve_dst (preload), bit1=clear_dst */
   uint32_t clear_argb;
+  uint32_t dst_w;       /* valid when target_sid == DF_GPU_SID_USER_VA */
+  uint32_t dst_h;
+  uint32_t dst_bpr;     /* 64-byte aligned row stride */
+  uint64_t dst_user_va; /* valid when target_sid == DF_GPU_SID_USER_VA */
   uint16_t dirty_x0, dirty_y0, dirty_x1, dirty_y1;
 };
 
 static struct df_mali_quad_desc g_g2_quads[DF_GPU_G2_MAX_QUADS];
+static uint8_t g_g2_inbuf[20480] __attribute__((aligned(64)));
+static uint64_t g_g2_pas[DF_GPU_G2_MAX_PAGES];
 
 static void df_flush_fb(void) {
   if (df_wdt) {
@@ -365,8 +384,11 @@ public:
 
 class DFIOAcceleratorUC : public IOUserClient {
   OSDeclareDefaultStructors(DFIOAcceleratorUC);
+  task_t fTask;
 
 public:
+  virtual bool initWithTask(task_t owningTask, void *securityID,
+                            UInt32 type) APPLE_KEXT_OVERRIDE;
   virtual IOReturn externalMethod(uint32_t selector,
                                   IOExternalMethodArguments *args,
                                   IOExternalMethodDispatch *dispatch,
@@ -425,6 +447,107 @@ IOReturn IOAcceleratorES::newUserClient(task_t owningTask, void *securityID,
   printf("acc: open type %u by pid %d\n", (unsigned)type, proc_selfpid());
   *handler = uc;
   return kIOReturnSuccess;
+}
+
+bool DFIOAcceleratorUC::initWithTask(task_t owningTask, void *securityID,
+                                     UInt32 type) {
+  if (!IOUserClient::initWithTask(owningTask, securityID, type)) {
+    return false;
+  }
+  fTask = owningTask;
+  return true;
+}
+
+static void df_cache_op_pa(uint64_t pa, uint32_t len, bool inv) {
+  if (!pa || !len) return;
+  uintptr_t kva = (uintptr_t)ml_static_ptovirt((vm_offset_t)pa);
+  if (!kva) return;
+  uintptr_t a = kva & ~63UL, e = kva + len;
+  if (inv) {
+    for (; a < e; a += 64) {
+      __asm__ volatile("dc civac, %0" ::"r"(a) : "memory");
+    }
+  } else {
+    for (; a < e; a += 64) {
+      __asm__ volatile("dc cvac, %0" ::"r"(a) : "memory");
+    }
+  }
+}
+
+struct DFPinnedUserBuf {
+  uint64_t user_va;
+  uint32_t byte_len;
+  uint32_t npages;
+  uint64_t gpu_va;
+  IOMemoryDescriptor *md;
+  bool is_target;
+};
+
+static int df_pin_and_map_user(task_t utask, DFPinnedUserBuf *pins,
+                               uint32_t *npins, bool *pt_dirty,
+                               uint64_t uva, uint32_t len, bool is_tgt,
+                               uint64_t *out_va) {
+  for (uint32_t p = 0; p < *npins; p++) {
+    if (pins[p].user_va == uva && pins[p].byte_len >= len) {
+      *out_va = pins[p].gpu_va;
+      return 0;
+    }
+  }
+  if (*npins >= DF_GPU_G2_MAX_PIN || !uva || len == 0 ||
+      len > (16u * 1024u * 1024u)) {
+    return -1;
+  }
+  uint64_t pg_base = uva & ~0xfffULL;
+  uint64_t pg_off  = uva & 0xfffULL;
+  uint64_t pg_len  = (pg_off + (uint64_t)len + 0xfffULL) & ~0xfffULL;
+  uint32_t npages  = (uint32_t)(pg_len >> 12);
+  if (npages == 0 || npages > DF_GPU_G2_MAX_PAGES) {
+    return -2;
+  }
+  IOOptionBits dir = is_tgt ? kIODirectionInOut : kIODirectionOut;
+  IOMemoryDescriptor *md = IOMemoryDescriptor::withAddressRange(
+      (mach_vm_address_t)pg_base, (mach_vm_size_t)pg_len, dir, utask);
+  if (!md) {
+    return -3;
+  }
+  if (md->prepare(dir) != kIOReturnSuccess) {
+    md->release();
+    return -4;
+  }
+  uint32_t pi = 0;
+  IOByteCount off = 0;
+  while (off < pg_len && pi < npages) {
+    IOByteCount seglen = 0;
+    addr64_t pa = md->getPhysicalSegment(off, &seglen);
+    if (!pa || seglen == 0) {
+      md->complete(dir);
+      md->release();
+      return -5;
+    }
+    if (seglen > pg_len - off) seglen = pg_len - off;
+    df_cache_op_pa((uint64_t)pa, (uint32_t)seglen, false);
+    for (IOByteCount so = 0; so < seglen && pi < npages; so += 0x1000) {
+      g_g2_pas[pi++] = ((uint64_t)pa + so) & ~0xfffULL;
+    }
+    off += seglen;
+  }
+  uint64_t slot_va = 0;
+  uint32_t idx = *npins;
+  if (pi != npages || df_mali_map_user_pages(idx, g_g2_pas, npages, &slot_va) != 0) {
+    md->complete(dir);
+    md->release();
+    return -6;
+  }
+  pins[idx].user_va = uva;
+  pins[idx].byte_len = len;
+  pins[idx].npages = npages;
+  pins[idx].gpu_va = slot_va + pg_off;
+  pins[idx].md = md;
+  pins[idx].is_target = is_tgt;
+  *out_va = pins[idx].gpu_va;
+  *npins = idx + 1;
+  *pt_dirty = true;
+  return 0;
 }
 
 IOReturn DFIOAcceleratorUC::externalMethod(uint32_t selector,
@@ -572,23 +695,53 @@ IOReturn DFIOAcceleratorUC::externalMethod(uint32_t selector,
     if (a->scalarOutputCount >= 2) a->scalarOutput[1] = (uint64_t)(int64_t)last_rc;
     return (last_rc == 0) ? kIOReturnSuccess : kIOReturnError;
   }
-  if (selector == 0x104U) { /* DF_GPU_SUBMIT_QUADS (Stage G2 batched Tiler+Fragment) */
-    if (!a->structureInput || a->structureInputSize < sizeof(DFGpuQuadBatchHeader)) {
+  if (selector == 0x104U) { /* DF_GPU_SUBMIT_QUADS (Stage G2/G4 batched Tiler+Fragment + OOL + user-VA) */
+    const uint8_t *in_ptr = NULL;
+    size_t in_sz = 0;
+    if (a->structureInput && a->structureInputSize >= sizeof(DFGpuQuadBatchHeader)) {
+      in_ptr = (const uint8_t *)a->structureInput;
+      in_sz = a->structureInputSize;
+    } else if (a->structureInputDescriptor) {
+      IOByteCount dsz = a->structureInputDescriptor->getLength();
+      if (dsz < sizeof(DFGpuQuadBatchHeader) || dsz > sizeof(g_g2_inbuf)) {
+        return kIOReturnBadArgument;
+      }
+      if (a->structureInputDescriptor->readBytes(0, g_g2_inbuf, dsz) != dsz) {
+        return kIOReturnBadArgument;
+      }
+      in_ptr = g_g2_inbuf;
+      in_sz = (size_t)dsz;
+    } else {
       return kIOReturnBadArgument;
     }
-    const DFGpuQuadBatchHeader *hdr = (const DFGpuQuadBatchHeader *)a->structureInput;
+    const DFGpuQuadBatchHeader *hdr = (const DFGpuQuadBatchHeader *)in_ptr;
     if (hdr->magic != DF_GPU_G2_MAGIC || hdr->quad_count == 0 ||
         hdr->quad_count > DF_GPU_G2_MAX_QUADS) {
       return kIOReturnBadArgument;
     }
     size_t need = sizeof(DFGpuQuadBatchHeader) + (size_t)hdr->quad_count * sizeof(DFGpuQuadIn);
-    if (a->structureInputSize < need) {
+    if (in_sz < need) {
       return kIOReturnBadArgument;
     }
     uint32_t sid = hdr->target_sid;
     uint32_t fb_w = DF_LCD_W, fb_h = DF_LCD_H, fb_bpr = DF_LCD_W * 4, fb_sz = DF_LCD_W * DF_LCD_H * 4;
     void *fb_kva = NULL;
-    if (sid != 0) {
+    bool dst_is_user = (sid == DF_GPU_SID_USER_VA);
+    if (dst_is_user) {
+      if (!hdr->dst_user_va || hdr->dst_w == 0 || hdr->dst_h == 0 ||
+          hdr->dst_w > 8192 || hdr->dst_h > 8192 || hdr->dst_bpr < hdr->dst_w * 4U ||
+          (hdr->dst_bpr & 63U) != 0) {
+        return kIOReturnBadArgument;
+      }
+      uint64_t calc = (uint64_t)hdr->dst_bpr * (uint64_t)hdr->dst_h;
+      if (calc == 0 || calc > (16u * 1024u * 1024u)) {
+        return kIOReturnBadArgument;
+      }
+      fb_w = hdr->dst_w;
+      fb_h = hdr->dst_h;
+      fb_bpr = hdr->dst_bpr;
+      fb_sz = (uint32_t)calc;
+    } else if (sid != 0) {
       if (sid >= DF_IOS_MAX_SURFACES || !g_ios_lock) {
         return kIOReturnBadArgument;
       }
@@ -604,69 +757,140 @@ IOReturn DFIOAcceleratorUC::externalMethod(uint32_t selector,
       fb_sz = g_ios_surfaces[sid].alloc_size;
       IOLockUnlock(g_ios_lock);
     }
-    const DFGpuQuadIn *qin = (const DFGpuQuadIn *)((const uint8_t *)a->structureInput + sizeof(DFGpuQuadBatchHeader));
+
+    DFPinnedUserBuf pins[DF_GPU_G2_MAX_PIN];
+    uint32_t npins = 0;
+    bool pt_dirty = false;
+    task_t utask = fTask ? fTask : current_task();
+
+    const DFGpuQuadIn *qin = (const DFGpuQuadIn *)(in_ptr + sizeof(DFGpuQuadBatchHeader));
     uint64_t target_va = 0;
     uint32_t tiler_us = 0, frag_us = 0;
     uint64_t cleaned_mask = 0;
+    int rc = 0;
     IOLockLock(g_gpu_lock);
-    if (df_mali_map_surface(sid, fb_kva, fb_sz, &target_va) != 0) {
-      IOLockUnlock(g_gpu_lock);
-      return kIOReturnNotReady;
+    if (dst_is_user) {
+      if (df_pin_and_map_user(utask, pins, &npins, &pt_dirty,
+                              hdr->dst_user_va, fb_sz, true, &target_va) != 0) {
+        rc = -20;
+      }
+    } else if (df_mali_map_surface(sid, fb_kva, fb_sz, &target_va) != 0) {
+      rc = -21;
     }
-    for (uint32_t i = 0; i < hdr->quad_count; i++) {
-      struct df_mali_quad_desc *qd = &g_g2_quads[i];
-      qd->kind = qin[i].kind;
-      qd->flags = qin[i].flags;
-      qd->src_gpu_va = 0;
-      qd->src_w = 0;
-      qd->src_h = 0;
-      qd->src_bpr = 0;
-      qd->sc_x0 = qin[i].sc_x0;
-      qd->sc_y0 = qin[i].sc_y0;
-      qd->sc_x1 = qin[i].sc_x1;
-      qd->sc_y1 = qin[i].sc_y1;
-      memcpy(qd->pos_f32, qin[i].pos_f32, sizeof(qd->pos_f32));
-      memcpy(qd->ubo_f32, qin[i].ubo_f32, sizeof(qd->ubo_f32));
-      if (qd->kind != 0U) {
-        uint32_t ssid = qin[i].src_sid;
-        if (ssid == DF_GPU_SID_WALL) {
-          qd->src_gpu_va = 0x30000000ULL; /* DF_MALI_WALL_VA */
-          qd->src_w = DF_WALL_W;
-          qd->src_h = DF_WALL_H;
-          qd->src_bpr = DF_WALL_W * 4U;
-        } else if (ssid >= 1U && ssid < DF_IOS_MAX_SURFACES && g_ios_lock) {
-          const void *skva = NULL;
-          uint32_t sw = 0, sh = 0, sbpr = 0, ssz = 0;
-          IOLockLock(g_ios_lock);
-          if (g_ios_surfaces[ssid].in_use && g_ios_surfaces[ssid].kva) {
-            skva = g_ios_surfaces[ssid].kva;
-            sw = g_ios_surfaces[ssid].width;
-            sh = g_ios_surfaces[ssid].height;
-            sbpr = g_ios_surfaces[ssid].bytes_per_row;
-            ssz = g_ios_surfaces[ssid].alloc_size;
-          }
-          IOLockUnlock(g_ios_lock);
-          uint64_t sva = 0;
-          if (skva && df_mali_map_surface(ssid, skva, ssz, &sva) == 0) {
-            qd->src_gpu_va = sva;
-            qd->src_w = sw;
-            qd->src_h = sh;
-            qd->src_bpr = sbpr;
-            if (!(cleaned_mask & (1ULL << ssid))) {
-              cleaned_mask |= (1ULL << ssid);
-              for (uintptr_t ca = (uintptr_t)skva & ~63UL; ca < (uintptr_t)skva + ssz; ca += 64) {
-                __asm__ volatile("dc cvac, %0" ::"r"(ca) : "memory");
+
+    if (rc == 0) {
+      for (uint32_t i = 0; i < hdr->quad_count; i++) {
+        struct df_mali_quad_desc *qd = &g_g2_quads[i];
+        qd->kind = qin[i].kind;
+        qd->flags = qin[i].flags;
+        qd->src_gpu_va = 0;
+        qd->src_w = 0;
+        qd->src_h = 0;
+        qd->src_bpr = 0;
+        qd->src_fmt = qin[i].src_fmt;
+        qd->sc_x0 = qin[i].sc_x0;
+        qd->sc_y0 = qin[i].sc_y0;
+        qd->sc_x1 = qin[i].sc_x1;
+        qd->sc_y1 = qin[i].sc_y1;
+        memcpy(qd->pos_f32, qin[i].pos_f32, sizeof(qd->pos_f32));
+        memcpy(qd->ubo_f32, qin[i].ubo_f32, sizeof(qd->ubo_f32));
+        if (qd->kind != 0U) {
+          uint32_t ssid = qin[i].src_sid;
+          if (ssid == DF_GPU_SID_WALL) {
+            qd->src_gpu_va = 0x30000000ULL; /* DF_MALI_WALL_VA */
+            qd->src_w = DF_WALL_W;
+            qd->src_h = DF_WALL_H;
+            qd->src_bpr = DF_WALL_W * 4U;
+            qd->src_fmt = 0U;
+          } else if (ssid == DF_GPU_SID_USER_VA) {
+            uint64_t slen = (uint64_t)qin[i].src_bpr * (uint64_t)qin[i].src_h;
+            uint64_t sva = 0;
+            if (qin[i].src_user_va && qin[i].src_w > 0 && qin[i].src_h > 0 &&
+                (qin[i].src_bpr & 63U) == 0 && slen > 0 && slen <= (16u * 1024u * 1024u) &&
+                df_pin_and_map_user(utask, pins, &npins, &pt_dirty,
+                                    qin[i].src_user_va, (uint32_t)slen, false, &sva) == 0) {
+              qd->src_gpu_va = sva;
+              qd->src_w = qin[i].src_w;
+              qd->src_h = qin[i].src_h;
+              qd->src_bpr = qin[i].src_bpr;
+            } else {
+              rc = -22;
+              break;
+            }
+          } else if (ssid >= 1U && ssid < DF_IOS_MAX_SURFACES && g_ios_lock) {
+            const void *skva = NULL;
+            uint32_t sw = 0, sh = 0, sbpr = 0, ssz = 0;
+            IOLockLock(g_ios_lock);
+            if (g_ios_surfaces[ssid].in_use && g_ios_surfaces[ssid].kva) {
+              skva = g_ios_surfaces[ssid].kva;
+              sw = g_ios_surfaces[ssid].width;
+              sh = g_ios_surfaces[ssid].height;
+              sbpr = g_ios_surfaces[ssid].bytes_per_row;
+              ssz = g_ios_surfaces[ssid].alloc_size;
+            }
+            IOLockUnlock(g_ios_lock);
+            uint64_t sva = 0;
+            if (skva && df_mali_map_surface(ssid, skva, ssz, &sva) == 0) {
+              qd->src_gpu_va = sva;
+              qd->src_w = sw;
+              qd->src_h = sh;
+              qd->src_bpr = sbpr;
+              if (!(cleaned_mask & (1ULL << ssid))) {
+                cleaned_mask |= (1ULL << ssid);
+                for (uintptr_t ca = (uintptr_t)skva & ~63UL; ca < (uintptr_t)skva + ssz; ca += 64) {
+                  __asm__ volatile("dc cvac, %0" ::"r"(ca) : "memory");
+                }
+                __asm__ volatile("dsb sy" ::: "memory");
               }
-              __asm__ volatile("dsb sy" ::: "memory");
             }
           }
         }
       }
     }
-    int rc = df_mali_submit_quads(target_va, fb_w, fb_h, fb_bpr,
-        hdr->flags, hdr->clear_argb,
-        hdr->dirty_x0, hdr->dirty_y0, hdr->dirty_x1, hdr->dirty_y1,
-        g_g2_quads, hdr->quad_count, fb_kva, fb_sz, &tiler_us, &frag_us);
+
+    if (rc == 0) {
+      if (pt_dirty) {
+        __asm__ volatile("dsb sy" ::: "memory");
+        if (df_mali_flush_pt() != 0) {
+          rc = -23;
+        }
+      }
+      if (rc == 0) {
+        rc = df_mali_submit_quads(target_va, fb_w, fb_h, fb_bpr,
+            hdr->flags, hdr->clear_argb,
+            hdr->dirty_x0, hdr->dirty_y0, hdr->dirty_x1, hdr->dirty_y1,
+            g_g2_quads, hdr->quad_count, fb_kva, fb_sz, &tiler_us, &frag_us);
+      }
+    }
+
+    /* Invalidate CPU cache on user-VA target dirty rows after GPU writeback, then unpin all */
+    if (npins > 0) {
+      if (dst_is_user && rc == 0 && pins[0].is_target && pins[0].md) {
+        uint32_t dy0 = hdr->dirty_y0 < fb_h ? hdr->dirty_y0 : 0;
+        uint32_t dy1 = (hdr->dirty_y1 < fb_h && hdr->dirty_y1 >= dy0) ? hdr->dirty_y1 : (fb_h - 1U);
+        uint64_t pg_off = pins[0].user_va & 0xfffULL;
+        IOByteCount rstart = pg_off + (IOByteCount)dy0 * fb_bpr;
+        IOByteCount rlen = (IOByteCount)(dy1 - dy0 + 1U) * fb_bpr;
+        IOByteCount roff = 0;
+        while (roff < rlen) {
+          IOByteCount seglen = 0;
+          addr64_t pa = pins[0].md->getPhysicalSegment(rstart + roff, &seglen);
+          if (!pa || seglen == 0) break;
+          if (seglen > rlen - roff) seglen = rlen - roff;
+          df_cache_op_pa((uint64_t)pa, (uint32_t)seglen, true);
+          roff += seglen;
+        }
+        __asm__ volatile("dsb sy" ::: "memory");
+      }
+      for (uint32_t p = 0; p < npins; p++) {
+        df_mali_unmap_user_pages(p, pins[p].npages);
+        if (pins[p].md) {
+          pins[p].md->complete(pins[p].is_target ? kIODirectionInOut : kIODirectionOut);
+          pins[p].md->release();
+        }
+      }
+      (void)df_mali_flush_pt();
+    }
     IOLockUnlock(g_gpu_lock);
     if (a->scalarOutputCount >= 1) a->scalarOutput[0] = (rc == 0) ? hdr->quad_count : 0;
     if (a->scalarOutputCount >= 2) a->scalarOutput[1] = tiler_us;
@@ -1802,12 +2026,40 @@ void DFSmartBattery::syncState(bool force) {
   setAtWarnLevel(pct <= 20U && !chg);
   setAtCriticalLevel(pct <= 5U && !chg);
   setProperty("FullyCharged", full ? kOSBooleanTrue : kOSBooleanFalse);
+  setProperty("CapacityEstimated", kOSBooleanFalse);
+  setProperty("AdapterInfo", (uint64_t)0U, 32);
+  setProperty("InstantAmperage", (uint64_t)(int64_t)ma, 32);
   setProperty("AppleRawMaxCapacity", (uint64_t)5000U, 32);
   setProperty("AppleRawCurrentCapacity", (uint64_t)(pct * 50U), 32);
   setProperty("DesignCapacity", (uint64_t)5000U, 32);
   setProperty("Temperature", (uint64_t)2980U, 32);
   setProperty("AdapterVoltage", (uint64_t)df_vbus_mv, 32);
+  if (ext) {
+    OSDictionary *ad = OSDictionary::withCapacity(6);
+    if (ad) {
+      uint32_t cur_ma = (ma > 500) ? (uint32_t)ma : 1500U;
+      uint32_t v_mv = df_vbus_mv ? df_vbus_mv : 5000U;
+      uint32_t watts = (cur_ma * v_mv) / 1000000U;
+      if (watts < 5U) watts = 5U;
+      OSNumber *nWatts = OSNumber::withNumber(watts, 32);
+      OSNumber *nCurr  = OSNumber::withNumber(cur_ma, 32);
+      OSNumber *nVolt  = OSNumber::withNumber(v_mv, 32);
+      OSNumber *nFam   = OSNumber::withNumber((uint64_t)0xe0004000U, 32);
+      OSString *sDesc  = OSString::withCString("usb host");
+      if (nWatts) { ad->setObject("Watts", nWatts); nWatts->release(); }
+      if (nCurr)  { ad->setObject("Current", nCurr); nCurr->release(); }
+      if (nVolt)  { ad->setObject("Voltage", nVolt); nVolt->release(); }
+      if (nFam)   { ad->setObject("FamilyCode", nFam); nFam->release(); }
+      if (sDesc)  { ad->setObject("Description", sDesc); sDesc->release(); }
+      ad->setObject("IsWireless", kOSBooleanFalse);
+      setProperty("AdapterDetails", ad);
+      ad->release();
+    }
+  } else {
+    removeProperty("AdapterDetails");
+  }
   updateStatus();
+  messageClients((UInt32)0xe0000130U /* kIOMessageServicePropertyChange */, NULL);
 }
 
 void DFSmartBattery::pollTimerAction(OSObject *owner, IOTimerEventSource *sender) {

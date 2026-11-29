@@ -350,10 +350,10 @@ def main():
             d['LowPriorityBackgroundIO'] = False
         lp['LaunchDaemons'][dp] = d
 
-    # Seed /private/var dirs (90 dirs) + 12 iOS 16.7.16 (20H392) prefs at boot
+    # Seed /private/var dirs (90 dirs) + prebaked .csstore + wallpaper + auto-register 50 apps + live battery/charging notifyd bridge
     lp['LaunchDaemons']['/System/Library/LaunchDaemons/com.darwinfire.seed.plist'] = {
         'Label': 'com.darwinfire.seed',
-        'ProgramArguments': ['/usr/bin/zprint', 'seed'],
+        'ProgramArguments': ['/usr/bin/zprint', 'boot'],
         'RunAtLoad': True,
         'JetsamProperties': {'JetsamMemoryLimit': 64},
         'StandardOutPath': '/dev/console',

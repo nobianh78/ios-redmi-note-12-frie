@@ -576,25 +576,36 @@ dfp_mv_to_pct(uint32_t mv, int charging)
 	return 50u;
 }
 
-static int
-dfp_syv690_configure(uint8_t r0b)
+static int dfp_prev_pg = -1;
+static uint32_t dfp_no_usb_ticks = 0;
+
+static uint8_t
+dfp_pick_iinlim(uint8_t r0b, uint8_t *out_ichg)
 {
-	/* Choose safe input current limit from SYV690 VBUS_STAT[7:5] + USB CDC host state:
-	 *   PC USB port (dfu_configured || VBUS_STAT==1 SDP || unknown 0): CAP at 500 mA (0x08)
-	 *     so Windows NEVER triggers "Power surge on the USB port"!
-	 *   Wall charger (DCP=3 / HVDCP=4): 2000 mA (0x26), ICHG 1792 mA (0x1c)
-	 *   CDP=2 / Adapter=5,6 (not enumerated on PC): 1500 mA (0x1c), ICHG 1536 mA (0x18) */
 	uint32_t vbus_stat = (r0b >> 5) & 7u;
 	uint8_t iinlim = 0x08u; /* 100 + 8*50 = 500 mA (USB 2.0 SDP spec max) */
 	uint8_t ichg   = 0x08u; /* 8 * 64 = 512 mA */
-	if (vbus_stat == 3u || vbus_stat == 4u) {
-		/* Hardware BC1.2 D+/D- shorted = wall charger DCP / HVDCP (never a PC USB port) */
+	if (dfu_configured) {
+		/* Connected to PC USB host: ALWAYS hard-cap at 500 mA to prevent Windows USB power surge */
+	} else if (vbus_stat == 3u || vbus_stat == 4u) {
+		/* Hardware BC1.2 D+/D- shorted = wall charger DCP / HVDCP */
 		iinlim = 0x26u; /* 100 + 38*50 = 2000 mA */
 		ichg   = 0x1Cu; /* 28 * 64 = 1792 mA */
-	} else if (!dfu_configured && (vbus_stat == 2u || vbus_stat == 5u || vbus_stat == 6u)) {
-		iinlim = 0x1Cu; /* 100 + 28*50 = 1500 mA (non-PC wall adapter / CDP) */
+	} else if (vbus_stat == 2u || vbus_stat == 5u || vbus_stat == 6u ||
+	           ((r0b & 0x04u) && dfp_no_usb_ticks >= 2u)) {
+		/* Wall adapter / CDP / dumb 5V USB-C brick (no PC USB enumeration for >= 10s) */
+		iinlim = 0x1Cu; /* 100 + 28*50 = 1500 mA */
 		ichg   = 0x18u; /* 24 * 64 = 1536 mA */
 	}
+	if (out_ichg) *out_ichg = ichg;
+	return iinlim;
+}
+
+static int
+dfp_syv690_configure(uint8_t r0b)
+{
+	uint8_t ichg = 0x08u;
+	uint8_t iinlim = dfp_pick_iinlim(r0b, &ichg);
 	/* REG00: EN_HIZ=0, EN_ILIM=0 (use SW IINLIM), IINLIM = 500 / 1500 / 2000 mA */
 	if (dfp_i2c6_write_reg(SYV690_ADDR, 0x00, iinlim) != 0) {
 		return -1;
@@ -622,21 +633,35 @@ dfp_syv690_poll(int log_now)
 	if (dfp_i2c6_read_reg(SYV690_ADDR, 0x00, &r00) != 0) return;
 
 	int pg = (r0b & 0x04u) ? 1 : 0;
-	/* If cable was unplugged (PG_STAT == 0), clear stale dfu_configured flag */
+	/* If cable was unplugged (PG_STAT == 0), clear stale dfu_configured flag & timer */
 	if (!pg) {
 		dfu_configured = 0;
+		dfp_no_usb_ticks = 0;
+	} else {
+		if (dfp_prev_pg == 0) {
+			/* Fresh cable plug-in: trigger BC1.2 D+/D- charger detection (REG02 bit 0) */
+			dfp_no_usb_ticks = 0;
+			(void)dfp_syv690_update_bits(0x02, 0x01u, 0x01u);
+			IOSleep(400);
+			(void)dfp_i2c6_read_reg(SYV690_ADDR, 0x0B, &r0b);
+			pg = (r0b & 0x04u) ? 1 : 0;
+			log_now = 1;
+		}
+		if (dfu_configured) {
+			dfp_no_usb_ticks = 0;
+		} else if (dfp_no_usb_ticks < 100u) {
+			dfp_no_usb_ticks++;
+		}
 	}
+	dfp_prev_pg = pg;
+
 	/* Re-apply dynamic PC USB (500 mA) vs Wall Charger (1500-2000 mA) current limit & kick WDT */
-	uint32_t vbus_stat = (r0b >> 5) & 7u;
-	uint8_t want_iinlim = 0x08u;
-	if (vbus_stat == 3u || vbus_stat == 4u) {
-		want_iinlim = 0x26u;
-	} else if (!dfu_configured && (vbus_stat == 2u || vbus_stat == 5u || vbus_stat == 6u)) {
-		want_iinlim = 0x1Cu;
-	}
+	uint8_t want_ichg = 0x08u;
+	uint8_t want_iinlim = dfp_pick_iinlim(r0b, &want_ichg);
 	if ((r00 & 0x80u) || (r00 & 0x3fu) != want_iinlim) {
 		(void)dfp_syv690_configure(r0b);
 		(void)dfp_i2c6_read_reg(SYV690_ADDR, 0x00, &r00);
+		log_now = 1;
 	} else {
 		/* Kick WD_RST (bit 6) and keep CHG_CONFIG=1 (bit 4) */
 		(void)dfp_syv690_update_bits(0x03, 0x70u, 0x50u);

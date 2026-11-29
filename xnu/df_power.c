@@ -577,23 +577,39 @@ dfp_mv_to_pct(uint32_t mv, int charging)
 }
 
 static int
-dfp_syv690_configure(void)
+dfp_syv690_configure(uint8_t r0b)
 {
-	/* REG00: EN_HIZ=0, EN_ILIM=0 (use SW IINLIM), IINLIM=0x1c (1500 mA; VINDPM protects PC USB) */
-	if (dfp_i2c6_write_reg(SYV690_ADDR, 0x00, 0x1Cu) != 0) {
+	/* Choose safe input current limit from SYV690 VBUS_STAT[7:5] + USB CDC host state:
+	 *   PC USB port (dfu_configured || VBUS_STAT==1 SDP || unknown 0): CAP at 500 mA (0x08)
+	 *     so Windows NEVER triggers "Power surge on the USB port"!
+	 *   Wall charger (DCP=3 / HVDCP=4): 2000 mA (0x26), ICHG 1792 mA (0x1c)
+	 *   CDP=2 / Adapter=5,6 (not enumerated on PC): 1500 mA (0x1c), ICHG 1536 mA (0x18) */
+	uint32_t vbus_stat = (r0b >> 5) & 7u;
+	uint8_t iinlim = 0x08u; /* 100 + 8*50 = 500 mA (USB 2.0 SDP spec max) */
+	uint8_t ichg   = 0x08u; /* 8 * 64 = 512 mA */
+	if (vbus_stat == 3u || vbus_stat == 4u) {
+		/* Hardware BC1.2 D+/D- shorted = wall charger DCP / HVDCP (never a PC USB port) */
+		iinlim = 0x26u; /* 100 + 38*50 = 2000 mA */
+		ichg   = 0x1Cu; /* 28 * 64 = 1792 mA */
+	} else if (!dfu_configured && (vbus_stat == 2u || vbus_stat == 5u || vbus_stat == 6u)) {
+		iinlim = 0x1Cu; /* 100 + 28*50 = 1500 mA (non-PC wall adapter / CDP) */
+		ichg   = 0x18u; /* 24 * 64 = 1536 mA */
+	}
+	/* REG00: EN_HIZ=0, EN_ILIM=0 (use SW IINLIM), IINLIM = 500 / 1500 / 2000 mA */
+	if (dfp_i2c6_write_reg(SYV690_ADDR, 0x00, iinlim) != 0) {
 		return -1;
 	}
 	/* REG02: CONV_START=1, CONV_RATE=1 (continuous 1s ADC for BATV/VBUSV/ICHGR) */
 	(void)dfp_syv690_update_bits(0x02, 0xC0u, 0xC0u);
 	/* REG03: WD_RST=1 (bit 6), OTG_CONFIG=0 (bit 5), CHG_CONFIG=1 (bit 4) */
 	(void)dfp_syv690_update_bits(0x03, 0x70u, 0x50u);
-	/* REG04: ICHG = 0x18 (24 * 64 = 1536 mA, matches stock Redmi 12 usb-ichg=1550 mA) */
-	(void)dfp_syv690_update_bits(0x04, 0x7Fu, 0x18u);
+	/* REG04: ICHG (512 mA on PC USB, 1536-1792 mA on wall charger) */
+	(void)dfp_syv690_update_bits(0x04, 0x7Fu, ichg);
 	/* REG06 (VREG): NEVER write above LK's stock battery ceiling! Leave untouched. */
-	/* REG07: WATCHDOG[5:4] = 01 (40s safety watchdog; kicked every 10s by dfp_thread) */
+	/* REG07: WATCHDOG[5:4] = 01 (40s safety watchdog; kicked every 5s by dfp_thread) */
 	(void)dfp_syv690_update_bits(0x07, 0x30u, 0x10u);
-	/* REG0D: FORCE_VINDPM=1 (bit 7), VINDPM=0x14 (2600 + 20*100 = 4600 mV, protects PC USB) */
-	(void)dfp_i2c6_write_reg(SYV690_ADDR, 0x0D, 0x94u);
+	/* REG0D: FORCE_VINDPM=1 (bit 7), VINDPM=0x13 (2600 + 19*100 = 4500 mV) */
+	(void)dfp_i2c6_write_reg(SYV690_ADDR, 0x0D, 0x93u);
 	return 0;
 }
 
@@ -602,12 +618,24 @@ dfp_syv690_poll(int log_now)
 {
 	uint8_t r00 = 0, r03 = 0, r0b = 0, r0c = 0, r0e = 0, r11 = 0, r12 = 0;
 
-	/* Kick 40s watchdog & ensure charging wasn't dropped by a previous WDT timeout */
-	if (dfp_i2c6_read_reg(SYV690_ADDR, 0x00, &r00) != 0) {
-		return;
+	if (dfp_i2c6_read_reg(SYV690_ADDR, 0x0B, &r0b) != 0) return;
+	if (dfp_i2c6_read_reg(SYV690_ADDR, 0x00, &r00) != 0) return;
+
+	/* If cable was unplugged (PG_STAT == 0), clear stale dfu_configured flag */
+	if (!(r0b & 0x04u)) {
+		dfu_configured = 0;
 	}
-	if ((r00 & 0x80u) || (r00 & 0x3fu) < 0x14u) {
-		(void)dfp_syv690_configure();
+	/* Re-apply dynamic PC USB (500 mA) vs Wall Charger (1500-2000 mA) current limit & kick WDT */
+	uint32_t vbus_stat = (r0b >> 5) & 7u;
+	uint8_t want_iinlim = 0x08u;
+	if (vbus_stat == 3u || vbus_stat == 4u) {
+		want_iinlim = 0x26u;
+	} else if (!dfu_configured && (vbus_stat == 2u || vbus_stat == 5u || vbus_stat == 6u)) {
+		want_iinlim = 0x1Cu;
+	}
+	if ((r00 & 0x80u) || (r00 & 0x3fu) != want_iinlim) {
+		(void)dfp_syv690_configure(r0b);
+		(void)dfp_i2c6_read_reg(SYV690_ADDR, 0x00, &r00);
 	} else {
 		/* Kick WD_RST (bit 6) and keep CHG_CONFIG=1 (bit 4) */
 		(void)dfp_syv690_update_bits(0x03, 0x70u, 0x50u);
@@ -615,7 +643,6 @@ dfp_syv690_poll(int log_now)
 		(void)dfp_syv690_update_bits(0x02, 0xC0u, 0xC0u);
 	}
 
-	if (dfp_i2c6_read_reg(SYV690_ADDR, 0x0B, &r0b) != 0) return;
 	(void)dfp_i2c6_read_reg(SYV690_ADDR, 0x0C, &r0c);
 	(void)dfp_i2c6_read_reg(SYV690_ADDR, 0x0E, &r0e);
 	(void)dfp_i2c6_read_reg(SYV690_ADDR, 0x11, &r11);
@@ -681,13 +708,14 @@ dfp_thread(void *arg __unused, int wait __unused)
 
 	/* 2. Probe SYV690 charger on I2C6 @ 0x6a */
 	dfp_i2c6_init();
-	uint8_t r14 = 0, r06 = 0;
+	uint8_t r14 = 0, r06 = 0, r0b = 0;
 	if (dfp_i2c6_read_reg(SYV690_ADDR, 0x14, &r14) == 0) {
 		(void)dfp_i2c6_read_reg(SYV690_ADDR, 0x06, &r06);
+		(void)dfp_i2c6_read_reg(SYV690_ADDR, 0x0B, &r0b);
 		dfp_chg_ok = 1;
-		printf("chg: SYV690 detected @ i2c6 0x6a (REG14=0x%02x PN=%u REV=%u VREG=%u mV)\n",
-		    r14, (r14 >> 3) & 7u, r14 & 3u, 3840u + (uint32_t)(r06 >> 2) * 16u);
-		(void)dfp_syv690_configure();
+		printf("chg: SYV690 detected @ i2c6 0x6a (REG14=0x%02x PN=%u REV=%u VREG=%u mV r0b=0x%02x usb=%d)\n",
+		    r14, (r14 >> 3) & 7u, r14 & 3u, 3840u + (uint32_t)(r06 >> 2) * 16u, r0b, dfu_configured);
+		(void)dfp_syv690_configure(r0b);
 		IOSleep(1200); /* allow first 1s ADC conversion to finish */
 		dfp_syv690_poll(1);
 	} else {
@@ -695,14 +723,14 @@ dfp_thread(void *arg __unused, int wait __unused)
 		    dfp_i2c_r16(I2C_DEBUGSTAT), dfp_i2c_r16(I2C_FIFO_STAT));
 	}
 
-	/* 3. Periodic watchdog kick + live battery monitor (every 10s) */
+	/* 3. Periodic watchdog kick + live PC/wall current adaptation (every 5s) */
 	uint32_t ticks = 0;
 	for (;;) {
-		IOSleep(10000);
+		IOSleep(5000);
 		ticks++;
 		if (dfp_chg_ok) {
 			/* Log every 60s (or first 3 ticks) to keep COM6 clean */
-			dfp_syv690_poll((ticks <= 3) || ((ticks % 6) == 0));
+			dfp_syv690_poll((ticks <= 3) || ((ticks % 12) == 0));
 		}
 	}
 }

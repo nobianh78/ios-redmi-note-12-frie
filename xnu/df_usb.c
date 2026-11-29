@@ -145,7 +145,7 @@ static const uint8_t dfu_dev_desc[18] = {
 	18, 1, 0x00, 0x02, 0x02, 0x00, 0x00, 64, 0x09, 0x12, 0x01, 0x00, 0x00, 0x01, 1, 2, 3, 1
 };
 static uint8_t dfu_cfg_desc[67] = {
-	9, 2, 67, 0, 2, 1, 0, 0x80, 50,                 /* config: 2 interfaces, bus powered 100 mA */
+	9, 2, 67, 0, 2, 1, 0, 0xC0, 250,                /* config: 2 interfaces, self-powered (battery) + 500 mA max */
 	9, 4, 0, 0, 1, 0x02, 0x02, 0x01, 0,             /* interface 0: CDC comm, ACM, AT */
 	5, 0x24, 0x00, 0x10, 0x01,                      /* CDC header 1.10 */
 	5, 0x24, 0x01, 0x00, 0x01,                      /* call management -> data iface 1 */

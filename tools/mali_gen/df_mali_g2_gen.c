@@ -38,12 +38,14 @@
 #define G2_OFF_RSD_TEX_BLD      0x0200
 #define G2_OFF_RSD_BLUR_OPQ     0x0280
 #define G2_OFF_RSD_BLUR_BLD     0x0300
+#define G2_OFF_RSD_SOLID_ADD    0x0380  /* QuartzCore b12: additive Src + Dst */
+#define G2_OFF_RSD_TEX_ADD      0x0400
 
-#define G2_OFF_SAMP_TXF         0x0380  /* 32B SAMPLER: unnormalized nearest (preload) */
-#define G2_OFF_SAMP_LINEAR      0x03A0  /* 32B SAMPLER: normalized bilinear clamp-to-edge */
-#define G2_OFF_SAMP_NEAREST     0x03C0  /* 32B SAMPLER: normalized nearest clamp-to-edge */
-#define G2_OFF_TLS              0x0400  /* 64B LOCAL_STORAGE */
-#define G2_OFF_TILER_TMPL       0x0480  /* BIFROST_TILER_JOB template (pan_size = 256..320B) */
+#define G2_OFF_SAMP_TXF         0x0480  /* 32B SAMPLER: unnormalized nearest (preload) */
+#define G2_OFF_SAMP_LINEAR      0x04A0  /* 32B SAMPLER: normalized bilinear clamp-to-edge */
+#define G2_OFF_SAMP_NEAREST     0x04C0  /* 32B SAMPLER: normalized nearest clamp-to-edge */
+#define G2_OFF_TLS              0x0500  /* 64B LOCAL_STORAGE */
+#define G2_OFF_TILER_TMPL       0x0580  /* BIFROST_TILER_JOB template (256B -> ends 0x0680) */
 #define G2_OFF_SHADERS          0x0800  /* Compiled Bifrost binaries, 128B aligned */
 
 static uint8_t g2_blob[G2_BLOB_MAX];
@@ -155,8 +157,9 @@ compile_fs(nir_builder *b, unsigned *cursor, int uses_tex, int uses_ubo)
    return res;
 }
 
+/* blend_mode: 0=OPAQUE (b1), 1=SRC_OVER premul (b3), 2=ADD Src+Dst (b12) */
 static void
-pack_rsd_pair(unsigned off, const struct compiled_fs *fs, int blend_over)
+pack_rsd_pair(unsigned off, const struct compiled_fs *fs, int blend_mode)
 {
    const struct pan_blendable_format rgba8 =
       GENX(panfrost_blendable_formats)[PIPE_FORMAT_R8G8B8A8_UNORM];
@@ -174,7 +177,7 @@ pack_rsd_pair(unsigned off, const struct compiled_fs *fs, int blend_over)
       cfg.stencil_front.mask = 0xFF;
       cfg.stencil_back = cfg.stencil_front;
       cfg.properties.zs_update_operation = MALI_PIXEL_KILL_STRONG_EARLY;
-      if (blend_over) {
+      if (blend_mode != 0) {
          cfg.properties.pixel_kill_operation = MALI_PIXEL_KILL_WEAK_EARLY;
          cfg.properties.allow_forward_pixel_to_kill = false;
          cfg.properties.allow_forward_pixel_to_be_killed = true;
@@ -186,15 +189,17 @@ pack_rsd_pair(unsigned off, const struct compiled_fs *fs, int blend_over)
 
    pan_pack(g2_blob + off + pan_size(RENDERER_STATE), BLEND, cfg) {
       cfg.round_to_fb_precision = true;
-      if (blend_over) {
+      if (blend_mode != 0) {
+         enum pipe_blendfactor dst_f = (blend_mode == 2) ?
+            PIPE_BLENDFACTOR_ONE : PIPE_BLENDFACTOR_INV_SRC_ALPHA;
          struct pan_blend_equation eq = {
             .blend_enable = true,
             .rgb_func = PIPE_BLEND_ADD,
             .rgb_src_factor = PIPE_BLENDFACTOR_ONE,
-            .rgb_dst_factor = PIPE_BLENDFACTOR_INV_SRC_ALPHA,
+            .rgb_dst_factor = dst_f,
             .alpha_func = PIPE_BLEND_ADD,
             .alpha_src_factor = PIPE_BLENDFACTOR_ONE,
-            .alpha_dst_factor = PIPE_BLENDFACTOR_INV_SRC_ALPHA,
+            .alpha_dst_factor = dst_f,
             .color_mask = 0xf,
          };
          cfg.load_destination = true;
@@ -344,7 +349,7 @@ main(int argc, char **argv)
       fs_blur = compile_fs(&b, &cursor, 1, 1);
    }
 
-   /* Pack 7 RENDERER_STATE + BLEND pairs */
+   /* Pack 9 RENDERER_STATE + BLEND pairs */
    pack_rsd_pair(G2_OFF_RSD_PRELOAD,   &fs_preload, 0);
    pack_rsd_pair(G2_OFF_RSD_SOLID_OPQ, &fs_solid,   0);
    pack_rsd_pair(G2_OFF_RSD_SOLID_BLD, &fs_solid,   1);
@@ -352,6 +357,8 @@ main(int argc, char **argv)
    pack_rsd_pair(G2_OFF_RSD_TEX_BLD,   &fs_tex,     1);
    pack_rsd_pair(G2_OFF_RSD_BLUR_OPQ,  &fs_blur,    0);
    pack_rsd_pair(G2_OFF_RSD_BLUR_BLD,  &fs_blur,    1);
+   pack_rsd_pair(G2_OFF_RSD_SOLID_ADD, &fs_solid,   2);
+   pack_rsd_pair(G2_OFF_RSD_TEX_ADD,   &fs_tex,     2);
 
    /* Pack 3 SAMPLER descriptors */
    pan_pack(g2_blob + G2_OFF_SAMP_TXF, SAMPLER, cfg) {
@@ -642,6 +649,8 @@ main(int argc, char **argv)
    fprintf(f, "#define DF_G2_RSD_TEX_BLD        (DF_MALI_G2_VA + 0x%04x)\n", G2_OFF_RSD_TEX_BLD);
    fprintf(f, "#define DF_G2_RSD_BLUR_OPQ       (DF_MALI_G2_VA + 0x%04x)\n", G2_OFF_RSD_BLUR_OPQ);
    fprintf(f, "#define DF_G2_RSD_BLUR_BLD       (DF_MALI_G2_VA + 0x%04x)\n", G2_OFF_RSD_BLUR_BLD);
+   fprintf(f, "#define DF_G2_RSD_SOLID_ADD      (DF_MALI_G2_VA + 0x%04x)\n", G2_OFF_RSD_SOLID_ADD);
+   fprintf(f, "#define DF_G2_RSD_TEX_ADD        (DF_MALI_G2_VA + 0x%04x)\n", G2_OFF_RSD_TEX_ADD);
    fprintf(f, "#define DF_G2_SAMP_TXF           (DF_MALI_G2_VA + 0x%04x)\n", G2_OFF_SAMP_TXF);
    fprintf(f, "#define DF_G2_SAMP_LINEAR        (DF_MALI_G2_VA + 0x%04x)\n", G2_OFF_SAMP_LINEAR);
    fprintf(f, "#define DF_G2_SAMP_NEAREST       (DF_MALI_G2_VA + 0x%04x)\n", G2_OFF_SAMP_NEAREST);
@@ -651,7 +660,7 @@ main(int argc, char **argv)
    fprintf(f, "#define DF_G2_TILER_DRAW_OFF     %u\n", tiler_draw_off);
    fprintf(f, "#define DF_G2_TILER_TCTX_OFF     %u\n", tiler_tctx_off);
    fprintf(f, "#define DF_G2_BGRA_FMT_HW        0x%08xU\n", bgra.hw);
-   /* Measure exact byte offsets of pointer fields inside DRAW & TEXTURE via canary packing */
+   /* Measure exact byte offsets of pointer fields inside DRAW & emit UBO / TEXTURE templates */
    {
       uint8_t d0[128], d1[128];
       struct { const char *name; int which; } probes[] = {
@@ -676,32 +685,63 @@ main(int argc, char **argv)
             if (p == 7) cfg.thread_storage = k;
          }
          unsigned found = 999;
-         for (unsigned b = 0; b + 8 <= pan_size(DRAW); b += 4) {
+         for (unsigned b = 0; b + 8 <= pan_size(DRAW); b += 8) {
             if (memcmp(d0 + b, d1 + b, 8) != 0) { found = b; break; }
          }
          assert(found < 128);
          fprintf(f, "#define %-24s %u\n", probes[p].name, found);
       }
-      /* Emit reference 32B TEXTURE template (linear BGRA8888 2D) */
-      uint8_t t_tmpl[32];
-      memset(t_tmpl, 0, sizeof(t_tmpl));
-      pan_pack(t_tmpl, TEXTURE, cfg) {
-         cfg.dimension = MALI_TEXTURE_DIMENSION_2D;
-         cfg.format = bgra.hw;
-         cfg.width = 1;
-         cfg.height = 1;
-         cfg.swizzle = 0 | (1 << 3) | (2 << 6) | (3 << 9);
-         cfg.texel_ordering = MALI_TEXTURE_LAYOUT_LINEAR;
-         cfg.levels = 1;
-         cfg.array_size = 1;
-         cfg.sample_count = 1;
+      /* Emit exact Bifrost v7 UNIFORM_BUFFER encoding (entries=4, pointer=0 vs 0x10000) */
+      uint8_t ub0[8] = {0}, ub1[8] = {0};
+      pan_pack(ub0, UNIFORM_BUFFER, cfg) { cfg.entries = 4; cfg.pointer = 0; }
+      pan_pack(ub1, UNIFORM_BUFFER, cfg) { cfg.entries = 4; cfg.pointer = 0x10000ULL; }
+      uint64_t u0 = 0, u1 = 0;
+      memcpy(&u0, ub0, 8);
+      memcpy(&u1, ub1, 8);
+      uint64_t diff = u1 ^ u0;
+      int ptr_lshift = 0;
+      if (diff >= 0x10000ULL) {
+         while ((0x10000ULL << ptr_lshift) < diff && ptr_lshift < 32) ptr_lshift++;
+      } else if (diff > 0) {
+         while ((0x10000ULL >> (-ptr_lshift)) > diff && ptr_lshift > -32) ptr_lshift--;
       }
-      fprintf(f, "static const uint32_t df_g2_tex_tmpl[8] = {");
-      for (unsigned i = 0; i < 8; i++) {
-         uint32_t w; memcpy(&w, t_tmpl + i * 4, 4);
-         fprintf(f, "%s0x%08xU", i ? ", " : "", w);
+      fprintf(stderr, "G2 UNIFORM_BUFFER: entries4_base=0x%016llx u1=0x%016llx diff=0x%016llx lshift=%d\n",
+              (unsigned long long)u0, (unsigned long long)u1, (unsigned long long)diff, ptr_lshift);
+      fprintf(f, "#define DF_G2_UBO_ENTRIES4_BASE  0x%016llxULL\n", (unsigned long long)u0);
+      fprintf(f, "#define DF_G2_UBO_PTR_LSHIFT     %d\n", ptr_lshift);
+
+      /* Emit 4 exact 32B TEXTURE templates: [0]=BGRA8888 (f1), [1]=BGRX8888 (f3), [2]=A8->AAAA (f9), [3]=L8->LLL1 (f10) */
+      const struct panfrost_format r8 = GENX(panfrost_pipe_format)[PIPE_FORMAT_R8_UNORM];
+      struct { uint32_t fmt_hw; uint32_t swz; } fmts[4] = {
+         { bgra.hw, (0u) | (1u << 3) | (2u << 6) | (3u << 9) }, /* BGRA -> RGBA */
+         { bgra.hw, (0u) | (1u << 3) | (2u << 6) | (5u << 9) }, /* BGRX -> RGB1 */
+         { r8.hw,   (0u) | (0u << 3) | (0u << 6) | (0u << 9) }, /* A8   -> RRRR */
+         { r8.hw,   (0u) | (0u << 3) | (0u << 6) | (5u << 9) }, /* L8   -> RRR1 */
+      };
+      fprintf(f, "static const uint32_t df_g2_tex_tmpls[4][8] = {\n");
+      for (int fi = 0; fi < 4; fi++) {
+         uint8_t t_tmpl[32];
+         memset(t_tmpl, 0, sizeof(t_tmpl));
+         pan_pack(t_tmpl, TEXTURE, cfg) {
+            cfg.dimension = MALI_TEXTURE_DIMENSION_2D;
+            cfg.format = fmts[fi].fmt_hw;
+            cfg.width = 1;
+            cfg.height = 1;
+            cfg.swizzle = fmts[fi].swz;
+            cfg.texel_ordering = MALI_TEXTURE_LAYOUT_LINEAR;
+            cfg.levels = 1;
+            cfg.array_size = 1;
+            cfg.sample_count = 1;
+         }
+         fprintf(f, "  {");
+         for (unsigned i = 0; i < 8; i++) {
+            uint32_t w; memcpy(&w, t_tmpl + i * 4, 4);
+            fprintf(f, "%s0x%08xU", i ? ", " : "", w);
+         }
+         fprintf(f, "},\n");
       }
       fprintf(f, "};\n");
+      fprintf(f, "#define df_g2_tex_tmpl (df_g2_tex_tmpls[0])\n");
       /* Also emit exact TILER_CONTEXT template (hierarchy_mask=0x28, single-sampled) */
       uint8_t tc_tmpl[128];
       memset(tc_tmpl, 0, sizeof(tc_tmpl));

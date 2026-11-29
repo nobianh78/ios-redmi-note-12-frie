@@ -29,12 +29,21 @@ jobs:
 
       - name: Add df_mali_gen target
         run: |
-          cp tools/mali_gen/df_mali_gen.c mesa/src/panfrost/lib/
+          cp tools/mali_gen/df_mali_gen.c tools/mali_gen/df_mali_g2_gen.c mesa/src/panfrost/lib/
           cat >> mesa/src/panfrost/lib/meson.build <<'EOF'
 
           df_mali_gen = executable(
             'df_mali_gen',
             files('df_mali_gen.c'),
+            c_args : ['-DPAN_ARCH=7', no_override_init_args],
+            gnu_symbol_visibility : 'hidden',
+            include_directories : [inc_include, inc_src, inc_mesa, inc_mapi, inc_gallium, inc_gallium_aux, inc_panfrost_hw, inc_panfrost],
+            dependencies : [libpanfrost_dep, idep_mesautil],
+          )
+
+          df_mali_g2_gen = executable(
+            'df_mali_g2_gen',
+            files('df_mali_g2_gen.c'),
             c_args : ['-DPAN_ARCH=7', no_override_init_args],
             gnu_symbol_visibility : 'hidden',
             include_directories : [inc_include, inc_src, inc_mesa, inc_mapi, inc_gallium, inc_gallium_aux, inc_panfrost_hw, inc_panfrost],
@@ -56,7 +65,7 @@ jobs:
         run: |
           export PATH="$HOME/.local/bin:$PATH"
           cd mesa
-          ninja -C build src/panfrost/lib/df_mali_gen
+          ninja -C build src/panfrost/lib/df_mali_gen src/panfrost/lib/df_mali_g2_gen
 
       - name: Generate blob
         run: |
@@ -64,7 +73,8 @@ jobs:
           PANDECODE_DUMP_FILE=stderr ./mesa/build/src/panfrost/lib/df_mali_gen xnu/df_mali_blob_solid.h solid 2>&1 | tee gen_solid.log
           ./mesa/build/src/panfrost/lib/df_mali_gen xnu/df_mali_blob_fc.h fc 2>&1 | tee gen_fc.log
           ./mesa/build/src/panfrost/lib/df_mali_gen xnu/df_mali_blob_tex64.h tex64 2>&1 | tee gen_tex64.log
-          head -c 600 xnu/df_mali_blob.h
+          PANDECODE_DUMP_FILE=stderr ./mesa/build/src/panfrost/lib/df_mali_g2_gen xnu/df_mali_g2_blob.h 2>&1 | tee gen_g2.log
+          head -c 900 xnu/df_mali_g2_blob.h
 
       - uses: actions/upload-artifact@v4
         with:
@@ -74,5 +84,7 @@ jobs:
             xnu/df_mali_blob_solid.h
             xnu/df_mali_blob_fc.h
             xnu/df_mali_blob_tex64.h
+            xnu/df_mali_g2_blob.h
             gen.log
             gen_solid.log
+            gen_g2.log

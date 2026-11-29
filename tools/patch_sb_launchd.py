@@ -251,6 +251,29 @@ def main():
             qc.enc_bl(0x1a7b4aef8, 0x1a94649e8), # bl   objc_release_x19 (completion)
             qc.enc_b(0x1a7b4aefc, 0x1a7b4af80),  # b    epilogue
         ), '-[ISConcreteIcon generateImageWithDescriptor:completion:] -> in-process [req generateImage]'),
+        # PlugInKit.framework (.13): stop SpringBoard's 119.5% CPU HostDiscovery retry storm when pkd is absent.
+        # 1) PKHost matchPlugIns reply block error path (0x1aaf324c4): instead of calling completion(nil, error)
+        #    (which causes callers/NSExtension to immediately retry forever across t0/t7/t8), return an empty
+        #    NSMutableSet and error=nil so PKDiscoveryDriver delivers 0 plugins once, installs passive watchers, and idles.
+        (0x1aaf324c4, struct.pack('<12I',
+            enc_adrp(0x1aaf324c4, 0x1dda93000, rd=8),   # adrp x8, #0x1dda93000
+            0xf9477500,                                  # ldr  x0, [x8, #0xee8]  (NSMutableSet class)
+            qc.enc_bl(0x1aaf324cc, 0x1aaf53de0),         # bl   objc_msgSend$set
+            qc.enc_bl(0x1aaf324d0, 0x1afb573d0),         # bl   objc_claimAutoreleasedReturnValue
+            0xaa0003f6,                                  # mov  x22, x0           (empty NSMutableSet +1)
+            0xf9401a80,                                  # ldr  x0, [x20, #0x30]  (HostDiscovery completion block)
+            0xf9400808,                                  # ldr  x8, [x0, #0x10]   (block->invoke)
+            0xaa1603e1,                                  # mov  x1, x22           (plugins = empty set)
+            0xd2800002,                                  # mov  x2, #0            (error = nil)
+            0xd63f0100,                                  # blr  x8
+            qc.enc_bl(0x1aaf324ec, 0x1afb574cc),         # bl   objc_release_x22
+            qc.enc_b(0x1aaf324f0, 0x1aaf329d4),          # b    epilogue (releases x19=error, x21=reply)
+        ), 'PlugInKit PKHost reply error path -> return empty NSMutableSet + nil error'),
+        # 2) PKDaemonClient: disable sync & async XPC_ERROR_CONNECTION_INTERRUPTED retry loops
+        (0x1aaf256d0, struct.pack('<I', qc.enc_b(0x1aaf256d0, 0x1aaf25804)),
+         '-[PKDaemonClient sendSynchronously:request:retry:reply:] -> skip sync retry'),
+        (0x1aaf3afe8, struct.pack('<I', 0xd503201f),
+         'PKDaemonClient async reply block -> nop retry branch'),
     ]
     resolved_dsc_patches = []
     for va, data, desc in dsc_extra_patches:

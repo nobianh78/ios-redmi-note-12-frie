@@ -396,9 +396,9 @@ main(int argc, char **argv)
       cfg.type = MALI_JOB_TYPE_TILER;
       cfg.index = 1;
    }
-   pan_section_pack(g2_blob + G2_OFF_TILER_TMPL, TILER_JOB, INVOCATION, cfg) {
-      panfrost_pack_work_groups_compute(&cfg, 1, 4, 1, 1, 1, 1, true, false);
-   }
+   panfrost_pack_work_groups_compute(
+      pan_section_ptr(g2_blob + G2_OFF_TILER_TMPL, TILER_JOB, INVOCATION),
+      1, 4, 1, 1, 1, 1, true, false);
    pan_section_pack(g2_blob + G2_OFF_TILER_TMPL, TILER_JOB, PRIMITIVE, cfg) {
       cfg.draw_mode = MALI_DRAW_MODE_TRIANGLE_STRIP;
       cfg.index_count = 4;
@@ -517,9 +517,8 @@ main(int argc, char **argv)
          cfg.entries = 4;
          cfg.pointer = WORK_VA + OFF_UBO0;
       }
-      uint32_t *p0 = (uint32_t *)(wm + OFF_PUSH0);
       for (unsigned i = 0; i < fs_solid.info.push.count; i++)
-         p0[i] = ((uint32_t *)q0_ubo)[fs_solid.info.push.words[i].offset / 4];
+         memcpy(wm + OFF_PUSH0 + i * 4, wm + OFF_UBO0 + fs_solid.info.push.words[i].offset, 4);
 
       memcpy(wm + OFF_TJ0, g2_blob + G2_OFF_TILER_TMPL, tiler_job_sz);
       pan_section_pack(wm + OFF_TJ0, TILER_JOB, HEADER, cfg) {
@@ -551,9 +550,8 @@ main(int argc, char **argv)
          cfg.entries = 4;
          cfg.pointer = WORK_VA + OFF_UBO1;
       }
-      uint32_t *p1 = (uint32_t *)(wm + OFF_PUSH1);
       for (unsigned i = 0; i < fs_tex.info.push.count; i++)
-         p1[i] = ((uint32_t *)q1_ubo)[fs_tex.info.push.words[i].offset / 4];
+         memcpy(wm + OFF_PUSH1 + i * 4, wm + OFF_UBO1 + fs_tex.info.push.words[i].offset, 4);
       pan_pack(wm + OFF_QSRF, SURFACE_WITH_STRIDE, cfg) {
          cfg.pointer = TEX_PIX_VA;
          cfg.row_stride = 256 * 4;

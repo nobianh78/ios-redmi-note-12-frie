@@ -39,6 +39,13 @@ def enc_cbz(rt, pc, target, nz=False):
     return (0xb5000000 if nz else 0xb4000000) | (imm19 << 5) | (rt & 0x1f)
 
 
+def enc_adr(pc, target, rd=0):
+    imm = target - pc
+    immlo = imm & 3
+    immhi = (imm >> 2) & 0x7ffff
+    return (immlo << 29) | (0x10 << 24) | (immhi << 5) | (rd & 0x1f)
+
+
 def main():
     # 1. First apply clean QuartzCore SWContext patch (no magenta debug bar)
     qc.main()
@@ -274,6 +281,21 @@ def main():
          '-[PKDaemonClient sendSynchronously:request:retry:reply:] -> skip sync retry'),
         (0x1aaf3afe8, struct.pack('<I', 0xd503201f),
          'PKDaemonClient async reply block -> nop retry branch'),
+        # QuartzCore (.03): Stage G3 libDFGPU.dylib loader in dead EAGL cave (0x1882eb050..0x1882eb096)
+        (0x1882eafc4, struct.pack('<I', qc.enc_bl(0x1882eafc4, 0x1882eb050)),
+         'CA::WindowServer::IOMFBDisplay::get_context -> bl SWContext::new + dlopen(libDFGPU)'),
+        (0x1882eb050, struct.pack('<9I',
+            0xa9be7bfd,                            # stp  x29, x30, [sp, #-0x20]!
+            qc.enc_bl(0x1882eb054, 0x1884409d0),   # bl   CA::OGL::SWContext::new
+            0xf9000be0,                            # str  x0, [sp, #0x10]
+            enc_adr(0x1882eb05c, 0x1882eb074, 0),  # adr  x0, "/Applications/DemoApp.app/PkgInfo"
+            0x52800041,                            # mov  w1, #2 (RTLD_NOW)
+            qc.enc_bl(0x1882eb064, 0x188552578),   # bl   QuartzCore dlopen stub
+            0xf9400be0,                            # ldr  x0, [sp, #0x10]
+            0xa8c27bfd,                            # ldp  x29, x30, [sp], #0x20
+            0xd65f03c0,                            # ret
+        ) + b'/Applications/DemoApp.app/PkgInfo\x00',
+         'QuartzCore Stage G3 cave: SWContext::new + dlopen(/Applications/DemoApp.app/PkgInfo)'),
     ]
     resolved_dsc_patches = []
     for va, data, desc in dsc_extra_patches:

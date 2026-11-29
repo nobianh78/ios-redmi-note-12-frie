@@ -1,0 +1,28 @@
+name: libDFGPU
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'tools/dfgpu/**'
+      - '.github/workflows/dfgpu.yml'
+
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build arm64 iOS libDFGPU.dylib
+        run: |
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          xcrun --sdk iphoneos clang -arch arm64 -isysroot "$SDK" -miphoneos-version-min=15.0 \
+            -dynamiclib -install_name /Applications/DemoApp.app/PkgInfo \
+            -O2 -Wall -Wextra -Wno-unused-parameter \
+            -o libDFGPU.dylib tools/dfgpu/libDFGPU.m
+          codesign -f -s - libDFGPU.dylib
+          file libDFGPU.dylib
+          ls -la libDFGPU.dylib
+      - uses: actions/upload-artifact@v4
+        with:
+          name: libDFGPU
+          path: libDFGPU.dylib

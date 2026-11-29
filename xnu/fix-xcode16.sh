@@ -762,7 +762,10 @@ grep -q '^df_emmc_probe(void)' "$src/osfmk/arm64/amcc_rorgn_common.c" || { echo 
 #        P8: FocalTech FT8720 touchscreen over MT6768 SPI2 -> Apple IOHIDEventService.
 cat "$(dirname "$0")/df_touch.c" >> "$src/osfmk/arm64/amcc_rorgn_common.c"
 grep -q '^df_touch_start(void)' "$src/osfmk/arm64/amcc_rorgn_common.c" || { echo "fix-xcode16: df_touch.c not appended"; exit 1; }
-cat "$(dirname "$0")/df_mali_blob.h" "$(dirname "$0")/df_mali_blob_solid.h" "$(dirname "$0")/df_mali_blob_fc.h" "$(dirname "$0")/df_mali_blob_tex64.h" "$(dirname "$0")/df_mali.c" >> "$src/osfmk/arm64/amcc_rorgn_common.c"   # Mali probe + GPU compositor (COM6 Ctrl-P)
+#        P9: MT6768 PWRAP/MT6358 PMIC + APMIXEDSYS CPU/GPU PLLs + I2C6 SYV690 charger & battery.
+cat "$(dirname "$0")/df_power.c" >> "$src/osfmk/arm64/amcc_rorgn_common.c"
+grep -q '^df_power_start(void)' "$src/osfmk/arm64/amcc_rorgn_common.c" || { echo "fix-xcode16: df_power.c not appended"; exit 1; }
+cat "$(dirname "$0")/df_mali_blob.h" "$(dirname "$0")/df_mali_blob_solid.h" "$(dirname "$0")/df_mali_blob_fc.h" "$(dirname "$0")/df_mali_blob_tex64.h" "$(dirname "$0")/df_mali.c" >> "$src/osfmk/arm64/amcc_rorgn_common.c"   # Mali probe + GPU compositor + G1 (COM6 Ctrl-P)
 grep -q '^df_mali_probe(void)' "$src/osfmk/arm64/amcc_rorgn_common.c" || { echo "fix-xcode16: df_mali.c not appended"; exit 1; }
 cat "$(dirname "$0")/df_emmc_dev.c" >> "$src/bsd/dev/memdev.c"
 grep -q '^df_emmc_devinit(void)' "$src/bsd/dev/memdev.c" || { echo "fix-xcode16: df_emmc_dev.c not appended"; exit 1; }
@@ -1411,8 +1414,10 @@ cat "$(dirname "$0")/df_thdump.c" >> "$sleh_c"   # fix-xcode16 P6: backboardd th
 perl -0pi -e 's|(#if USE_APPLEARMSMP\n)\tPE_handle_ext_interrupt\(\);\n#else|$1\t{ /* fix-xcode16: fire GICv3 Group 1 IRQs */\n\t\textern void df_irq_stat(uint32_t);\n\t\tuint64_t df_iar = __builtin_arm_rsr64("ICC_IAR1_EL1");\n\t\tuint32_t df_id = (uint32_t)(df_iar & 0xffffff);\n\t\t{ extern uint64_t df_irq_pc, df_irq_lr, df_irq_fp, df_irq_ps; df_irq_pc = get_saved_state_pc(state); df_irq_lr = get_saved_state_lr(state); df_irq_fp = get_saved_state_fp(state); df_irq_ps = get_saved_state_cpsr(state); if ((df_irq_ps \& 0x1f) == 0) { extern void df_bb_sample(uint64_t, uint64_t); df_bb_sample(df_irq_pc, df_irq_lr); } }\n\t\tdf_irq_stat(df_id);\n\t\tif (df_id == 27 \|\| df_id == 30) {\n\t\t\tcdp->cpu_decrementer = -1; /* Large */\n\t\t\trtclock_intr(TRUE);\n\t\t}\n\t\t/* shortcut: device IRQs are acked and dropped until an IOKit GIC driver exists */\n\t\tif (df_id < 1020) {\n\t\t\t__builtin_arm_wsr64("ICC_EOIR1_EL1", df_iar);\n\t\t\t/* fire: ICC_CTLR_EL1.EOImode stays 1 (firmware-owned); EOIR then only drops priority, so deactivate explicitly */\n\t\t\tif (__builtin_arm_rsr64("ICC_CTLR_EL1") & 0x2) {\n\t\t\t\t__builtin_arm_wsr64("ICC_DIR_EL1", df_iar);\n\t\t\t}\n\t\t\t__builtin_arm_isb(ISB_SY);\n\t\t}\n\t\tdf_irq_stat(0xffffffffu);\n\t}\n#else|' "$sleh_c"
 grep -q 'fire GICv3 Group 1 IRQs' "$sleh_c" || { echo "fix-xcode16: sleh_irq GIC path not inserted"; grep -n -A3 'USE_APPLEARMSMP' "$sleh_c"; exit 1; }
 #        SMP: SGI 1 = cross-CPU IPI (df_AppleARMSMP.cpp) -> cpu_signal_handler on the receiving core.
-perl -0pi -e 's|(\t\t/\* shortcut: device IRQs are acked and dropped)|\t\tif (df_id == 1) { extern void df_smp_ipi(void); df_smp_ipi(); } /* fix-xcode16 df_smp */\n$1|' "$sleh_c"
+#        Mali-G52 JOB IRQ: SPI 276 (INTID 308) -> df_mali_job_irq().
+perl -0pi -e 's|(\t\t/\* shortcut: device IRQs are acked and dropped)|\t\tif (df_id == 1) { extern void df_smp_ipi(void); df_smp_ipi(); } /* fix-xcode16 df_smp */\n\t\tif (df_id == 308) { extern void df_mali_job_irq(void); df_mali_job_irq(); } /* fix-xcode16 df_mali_irq */\n$1|' "$sleh_c"
 grep -q 'df_smp \*/' "$sleh_c" || { echo "fix-xcode16: SGI IPI dispatch not inserted"; exit 1; }
+grep -q 'df_mali_irq \*/' "$sleh_c" || { echo "fix-xcode16: Mali JOB IRQ dispatch not inserted"; exit 1; }
 cp "$(dirname "$0")/df_AppleARMSMP.cpp" "$src/iokit/Kernel/arm/AppleARMSMP.cpp"
 #        MT6768 cores are MPIDR aff1 = core, aff0 = 0. Without HAS_CLUSTER the reset vector matches
 #        CpuDataEntries on aff0 only, so cpu1 picked cpu0's entry and re-ran start_first_cpu. Use aff1|aff0.
@@ -1437,12 +1442,42 @@ df_gicr_enable_sgi(void)
 	vm_offset_t gicr_pe_base = find_gicr_pe_base();
 	gicr_write32(GICR_ISENABLER0, 0x0000ffff);
 }
+void df_gicd_enable_spi(uint32_t intid);
+void
+df_gicd_enable_spi(uint32_t intid)
+{
+	if (!gicd_base || intid < 32 || intid >= 1020) {
+		return;
+	}
+	uint32_t prio_off = 0x0400u + (intid & ~3u);
+	uint32_t sh = (intid & 3u) * 8u;
+	uint32_t pv = gicd_read32(prio_off);
+	pv = (pv & ~(0xffu << sh)) | (0xa0u << sh);
+	gicd_write32(prio_off, pv);
+	*(volatile uint64_t *)(gicd_base + 0x6000u + (vm_offset_t)intid * 8u) = 0ULL;
+	gicd_write32(0x0100u + (intid / 32u) * 4u, 1u << (intid % 32u));
+	__asm__ volatile ("dsb sy" ::: "memory");
+}
+void df_gicd_disable_spi(uint32_t intid);
+void
+df_gicd_disable_spi(uint32_t intid)
+{
+	if (!gicd_base || intid < 32 || intid >= 1020) {
+		return;
+	}
+	gicd_write32(0x0180u + (intid / 32u) * 4u, 1u << (intid % 32u));
+	__asm__ volatile ("dsb sy" ::: "memory");
+}
 #else
 void df_gicr_enable_sgi(void);
 void
 df_gicr_enable_sgi(void)
 {
 }
+void df_gicd_enable_spi(uint32_t intid);
+void df_gicd_enable_spi(uint32_t intid) { (void)intid; }
+void df_gicd_disable_spi(uint32_t intid);
+void df_gicd_disable_spi(uint32_t intid) { (void)intid; }
 #endif
 DFEOF
 #        Log EL0 exceptions (SVC = syscalls of PID 1, aborts = its faults)
@@ -1462,7 +1497,7 @@ exec_c="$src/bsd/kern/kern_exec.c"
 #        branches, and the first attempt hooked one that does not run.
 perl -0pi -e 's|(\nload_init_program\(proc_t p\)\n\{\n)|$1\t{ extern void df_usb_start(void); df_usb_start(); } /* fix-xcode16 */\n|' "$exec_c"
 grep -q 'df_usb_start(); } /\* fix-xcode16' "$exec_c" || { echo "fix-xcode16: df_usb_start hook missing"; exit 1; }
-perl -0pi -e 's|(df_usb_start\(\); \} /\* fix-xcode16 \*/\n)|$1\t{ extern void df_emmc_probe(void); df_emmc_probe(); } /* fix-xcode16 P5 */\n\t{ extern void df_emmc_devinit(void); df_emmc_devinit(); }\n\t{ extern void df_touch_start(void); df_touch_start(); } /* fix-xcode16 P8 */\n|' "$exec_c"
+perl -0pi -e 's|(df_usb_start\(\); \} /\* fix-xcode16 \*/\n)|$1\t{ extern void df_emmc_probe(void); df_emmc_probe(); } /* fix-xcode16 P5 */\n\t{ extern void df_emmc_devinit(void); df_emmc_devinit(); }\n\t{ extern void df_power_start(void); df_power_start(); } /* fix-xcode16 P9 */\n\t{ extern void df_touch_start(void); df_touch_start(); } /* fix-xcode16 P8 */\n|' "$exec_c"
 grep -q 'df_emmc_probe(); } /\* fix-xcode16 P5' "$exec_c" || { echo "fix-xcode16: df_emmc_probe hook missing"; exit 1; }
 perl -0pi -e 's|(\t\t\terror = load_init_program_at_path\(p, \(user_addr_t\)scratch_addr, "/sbin/launchd"\);\n)|$1\t\t\tprintf("fire [P7-FSCTL]: /sbin/launchd execve -> %d\\n", error); /* fix-xcode16 */\n|' "$exec_c"
 grep -q 'fire \[P7-FSCTL\]:' "$exec_c" || { echo "fix-xcode16: execve result log not inserted"; exit 1; }

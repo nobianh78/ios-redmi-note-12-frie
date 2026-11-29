@@ -12,6 +12,7 @@
 #include <IOKit/IOTimerEventSource.h>
 #include <IOKit/IOUserClient.h>
 #include <IOKit/IOWorkLoop.h>
+#include <IOKit/pwr_mgt/IOPMPowerSource.h>
 #include "df_apple_logo.h"
 
 extern "C" int proc_selfpid(void);
@@ -86,8 +87,51 @@ __asm__(".section __TEXT,__const\n"
         ".incbin \"@DF_WALL_PATH@\"\n"
         ".text\n");
 extern "C" const uint32_t df_wall_px[DF_WALL_W * DF_WALL_H];
-/* xnu/df_mali.c: GPU compositor; returns 0 when the Mali drew the frame, -1 -> CPU path */
+/* xnu/df_mali.c: GPU compositor + G1 MMU/submit; returns 0 when the Mali drew the frame */
 extern "C" int df_mali_compose(const uint32_t *swfb);
+extern "C" int df_mali_map_surface(uint32_t sid, const void *kva, uint32_t alloc_size, uint64_t *out_gpu_va);
+extern "C" int df_mali_unmap_surface(uint32_t sid);
+extern "C" int df_mali_fill_rect(uint64_t target_gpu_va, uint32_t fb_w, uint32_t fb_h,
+    uint32_t fb_stride, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
+    uint32_t argb, void *target_kva, uint32_t target_alloc_sz);
+extern "C" int df_mali_submit_raw(uint64_t job_va, uint32_t slot, uint32_t *out_raw);
+extern "C" void df_mali_get_stats(uint32_t *gpu_id, uint32_t *gpu_mhz, uint32_t *armed,
+    uint32_t *irq_cnt, uint32_t *comp_frames, uint32_t *g1_jobs);
+
+/* xnu/df_power.c: live SYV690 charger + battery telemetry */
+extern "C" volatile int df_batt_valid;
+extern "C" volatile uint32_t df_batt_pct;
+extern "C" volatile uint32_t df_batt_mv;
+extern "C" volatile uint32_t df_vbus_mv;
+extern "C" volatile int32_t df_ichg_ma;
+extern "C" volatile int df_batt_charging;
+extern "C" volatile int df_batt_ext_conn;
+extern "C" volatile int df_batt_full;
+
+static IOLock *g_gpu_lock = NULL;
+
+/* G1 userspace GPU command buffer structs (DFIOAcceleratorUC sel 0x103) */
+#define DF_GPU_MAGIC        0x44464731U /* "DFG1" */
+#define DF_GPU_OP_FILL_RECT 1U
+#define DF_GPU_OP_RAW_JOB   2U
+#define DF_GPU_MAX_CMDS     64U
+
+struct DFGpuCmd {
+  uint32_t op;
+  uint32_t arg0;      /* FILL_RECT: x | RAW_JOB: slot (0=JS0, 1=JS1) */
+  uint32_t arg1;      /* FILL_RECT: y */
+  uint32_t arg2;      /* FILL_RECT: w */
+  uint32_t arg3;      /* FILL_RECT: h */
+  uint32_t color;     /* FILL_RECT: 0xAARRGGBB */
+  uint64_t job_va;    /* RAW_JOB: GPU VA of job descriptor */
+};
+
+struct DFGpuSubmitHeader {
+  uint32_t magic;
+  uint32_t target_sid; /* 0 = physical LCD FB, 1..63 = IOSurface slot */
+  uint32_t cmd_count;
+  uint32_t flags;
+};
 
 static void df_flush_fb(void) {
   if (df_wdt) {
@@ -344,14 +388,148 @@ IOReturn DFIOAcceleratorUC::externalMethod(uint32_t selector,
                                            IOExternalMethodArguments *a,
                                            IOExternalMethodDispatch *dispatch,
                                            OSObject *target, void *reference) {
-  printf("acc sel %u pid %d\n", selector, proc_selfpid());
   for (uint32_t i = 0; i < a->scalarOutputCount; i++) {
     a->scalarOutput[i] = 0;
   }
   if (a->structureOutput && a->structureOutputSize) {
     bzero(a->structureOutput, a->structureOutputSize);
   }
-  return kIOReturnSuccess;
+  if (selector < 0x100U) {
+    static unsigned s_acc_logs = 0;
+    if (s_acc_logs++ < 30) {
+      printf("acc sel %u pid %d\n", selector, proc_selfpid());
+    }
+    return kIOReturnSuccess;
+  }
+  if (!g_gpu_lock) {
+    g_gpu_lock = IOLockAlloc();
+  }
+  if (selector == 0x100U) { /* DF_GPU_GET_INFO */
+    uint32_t gid = 0, mhz = 0, armed = 0, irqs = 0, frames = 0, jobs = 0;
+    df_mali_get_stats(&gid, &mhz, &armed, &irqs, &frames, &jobs);
+    if (a->scalarOutputCount >= 1) a->scalarOutput[0] = gid;
+    if (a->scalarOutputCount >= 2) a->scalarOutput[1] = mhz;
+    if (a->scalarOutputCount >= 3) a->scalarOutput[2] = armed;
+    if (a->scalarOutputCount >= 4) a->scalarOutput[3] = irqs;
+    if (a->scalarOutputCount >= 5) a->scalarOutput[4] = frames;
+    if (a->scalarOutputCount >= 6) a->scalarOutput[5] = jobs;
+    if (a->structureOutput && a->structureOutputSize >= 32) {
+      uint32_t *o = (uint32_t *)a->structureOutput;
+      o[0] = gid;
+      o[1] = mhz;
+      o[2] = DF_LCD_W;
+      o[3] = DF_LCD_H;
+      o[4] = DF_LCD_W * 4;
+      o[5] = armed;
+      o[6] = irqs;
+      o[7] = jobs;
+    }
+    return kIOReturnSuccess;
+  }
+  if (selector == 0x101U) { /* DF_GPU_MAP_SURFACE: in[0]=sid -> out[0]=gpu_va, out[1..4]=w,h,bpr,sz */
+    uint32_t sid = (a->scalarInputCount >= 1) ? (uint32_t)a->scalarInput[0] : 0U;
+    uint64_t gpu_va = 0;
+    uint32_t w = DF_LCD_W, h = DF_LCD_H, bpr = DF_LCD_W * 4, sz = DF_LCD_W * DF_LCD_H * 4;
+    const void *kva = NULL;
+    if (sid != 0) {
+      if (sid >= DF_IOS_MAX_SURFACES || !g_ios_lock) {
+        return kIOReturnBadArgument;
+      }
+      IOLockLock(g_ios_lock);
+      if (!g_ios_surfaces[sid].in_use || !g_ios_surfaces[sid].kva) {
+        IOLockUnlock(g_ios_lock);
+        return kIOReturnNotFound;
+      }
+      kva = g_ios_surfaces[sid].kva;
+      w = g_ios_surfaces[sid].width;
+      h = g_ios_surfaces[sid].height;
+      bpr = g_ios_surfaces[sid].bytes_per_row;
+      sz = g_ios_surfaces[sid].alloc_size;
+      IOLockUnlock(g_ios_lock);
+    }
+    IOLockLock(g_gpu_lock);
+    int rc = df_mali_map_surface(sid, kva, sz, &gpu_va);
+    IOLockUnlock(g_gpu_lock);
+    if (rc != 0) {
+      return kIOReturnError;
+    }
+    if (a->scalarOutputCount >= 1) a->scalarOutput[0] = gpu_va;
+    if (a->scalarOutputCount >= 2) a->scalarOutput[1] = w;
+    if (a->scalarOutputCount >= 3) a->scalarOutput[2] = h;
+    if (a->scalarOutputCount >= 4) a->scalarOutput[3] = bpr;
+    if (a->scalarOutputCount >= 5) a->scalarOutput[4] = sz;
+    return kIOReturnSuccess;
+  }
+  if (selector == 0x102U) { /* DF_GPU_UNMAP_SURFACE: in[0]=sid */
+    uint32_t sid = (a->scalarInputCount >= 1) ? (uint32_t)a->scalarInput[0] : 0U;
+    IOLockLock(g_gpu_lock);
+    (void)df_mali_unmap_surface(sid);
+    IOLockUnlock(g_gpu_lock);
+    return kIOReturnSuccess;
+  }
+  if (selector == 0x103U) { /* DF_GPU_SUBMIT: structureInput = DFGpuSubmitHeader + DFGpuCmd[] */
+    if (!a->structureInput || a->structureInputSize < sizeof(DFGpuSubmitHeader)) {
+      return kIOReturnBadArgument;
+    }
+    const DFGpuSubmitHeader *hdr = (const DFGpuSubmitHeader *)a->structureInput;
+    if (hdr->magic != DF_GPU_MAGIC || hdr->cmd_count == 0 ||
+        hdr->cmd_count > DF_GPU_MAX_CMDS) {
+      return kIOReturnBadArgument;
+    }
+    size_t need = sizeof(DFGpuSubmitHeader) + (size_t)hdr->cmd_count * sizeof(DFGpuCmd);
+    if (a->structureInputSize < need) {
+      return kIOReturnBadArgument;
+    }
+    uint32_t sid = hdr->target_sid;
+    uint32_t fb_w = DF_LCD_W, fb_h = DF_LCD_H, fb_bpr = DF_LCD_W * 4, fb_sz = DF_LCD_W * DF_LCD_H * 4;
+    void *fb_kva = NULL;
+    if (sid != 0) {
+      if (sid >= DF_IOS_MAX_SURFACES || !g_ios_lock) {
+        return kIOReturnBadArgument;
+      }
+      IOLockLock(g_ios_lock);
+      if (!g_ios_surfaces[sid].in_use || !g_ios_surfaces[sid].kva) {
+        IOLockUnlock(g_ios_lock);
+        return kIOReturnNotFound;
+      }
+      fb_kva = g_ios_surfaces[sid].kva;
+      fb_w = g_ios_surfaces[sid].width;
+      fb_h = g_ios_surfaces[sid].height;
+      fb_bpr = g_ios_surfaces[sid].bytes_per_row;
+      fb_sz = g_ios_surfaces[sid].alloc_size;
+      IOLockUnlock(g_ios_lock);
+    }
+    const DFGpuCmd *cmds = (const DFGpuCmd *)((const uint8_t *)a->structureInput + sizeof(DFGpuSubmitHeader));
+    uint64_t target_va = 0;
+    uint32_t done = 0;
+    int last_rc = 0;
+    IOLockLock(g_gpu_lock);
+    if (df_mali_map_surface(sid, fb_kva, fb_sz, &target_va) != 0) {
+      IOLockUnlock(g_gpu_lock);
+      return kIOReturnNotReady;
+    }
+    for (uint32_t i = 0; i < hdr->cmd_count; i++) {
+      if (cmds[i].op == DF_GPU_OP_FILL_RECT) {
+        last_rc = df_mali_fill_rect(target_va, fb_w, fb_h, fb_bpr,
+            cmds[i].arg0, cmds[i].arg1, cmds[i].arg2, cmds[i].arg3,
+            cmds[i].color, fb_kva, fb_sz);
+      } else if (cmds[i].op == DF_GPU_OP_RAW_JOB) {
+        uint32_t raw = 0;
+        last_rc = df_mali_submit_raw(cmds[i].job_va, cmds[i].arg0, &raw);
+      } else {
+        last_rc = -10;
+      }
+      if (last_rc != 0) {
+        break;
+      }
+      done++;
+    }
+    IOLockUnlock(g_gpu_lock);
+    if (a->scalarOutputCount >= 1) a->scalarOutput[0] = done;
+    if (a->scalarOutputCount >= 2) a->scalarOutput[1] = (uint64_t)(int64_t)last_rc;
+    return (last_rc == 0) ? kIOReturnSuccess : kIOReturnError;
+  }
+  return kIOReturnUnsupported;
 }
 
 IOReturn DFIOAcceleratorUC::clientClose(void) {
@@ -692,7 +870,13 @@ IOReturn DFMobileFramebufferUC::externalMethod(
           }
         }
       }
-      if (g_boot_logo_done && df_mali_compose(present_kva) == 0) {
+      int mali_rc = -1;
+      if (g_boot_logo_done) {
+        if (g_gpu_lock) IOLockLock(g_gpu_lock);
+        mali_rc = df_mali_compose(present_kva);
+        if (g_gpu_lock) IOLockUnlock(g_gpu_lock);
+      }
+      if (g_boot_logo_done && mali_rc == 0) {
         gpu_done = 1;   /* Mali-G52 composited native 1080x2400 (stride 4352 B) straight into LCD */
       } else if (g_boot_logo_done) {
         /* CPU fallback before Mali auto-arms: native 1:1 1080x2400 + true premultiplied alpha */
@@ -1035,6 +1219,11 @@ void DFCoreSurfaceUC::releaseSlotLocked(uint32_t sid) {
   if (s->in_use) {
     s->refcnt--;
     if (s->refcnt <= 0) {
+      if (g_gpu_lock) {
+        IOLockLock(g_gpu_lock);
+        (void)df_mali_unmap_surface(sid);
+        IOLockUnlock(g_gpu_lock);
+      }
       if (s->md) {
         s->md->release();
       }
@@ -1420,11 +1609,121 @@ extern "C" void df_path_log(const char *path) {
   }
 }
 
+/* Live Battery / Charger Power Source backed by xnu/df_power.c (SYV690 @ i2c6 0x6a) */
+class DFSmartBattery : public IOPMPowerSource {
+  OSDeclareDefaultStructors(DFSmartBattery);
+
+  IOWorkLoop *fWL;
+  IOTimerEventSource *fPollTimer;
+  uint32_t fLastPct;
+  int fLastChg;
+  int fLastExt;
+  uint32_t fTicks;
+
+  static void pollTimerAction(OSObject *owner, IOTimerEventSource *sender);
+  void syncState(bool force);
+
+public:
+  virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
+  virtual void stop(IOService *provider) APPLE_KEXT_OVERRIDE;
+};
+
+OSDefineMetaClassAndStructors(DFSmartBattery, IOPMPowerSource);
+
+void DFSmartBattery::syncState(bool force) {
+  uint32_t pct = df_batt_pct;
+  if (pct > 100U) pct = 100U;
+  uint32_t mv = df_batt_mv ? df_batt_mv : 4000U;
+  int32_t ma = df_ichg_ma;
+  int chg = df_batt_charging ? 1 : 0;
+  int ext = df_batt_ext_conn ? 1 : 0;
+  int full = df_batt_full ? 1 : 0;
+  if (!force && pct == fLastPct && chg == fLastChg && ext == fLastExt && (fTicks % 6U) != 0) {
+    return;
+  }
+  fLastPct = pct;
+  fLastChg = chg;
+  fLastExt = ext;
+  setBatteryInstalled(true);
+  setMaxCapacity(100U);
+  setCurrentCapacity(pct);
+  setExternalConnected(ext != 0);
+  setExternalChargeCapable(ext != 0);
+  setIsCharging(chg != 0);
+  setVoltage(mv);
+  setAmperage((int)ma);
+  setCycleCount(1U);
+  setTimeRemaining(-1);
+  setAtWarnLevel(pct <= 20U && !chg);
+  setAtCriticalLevel(pct <= 5U && !chg);
+  setProperty("FullyCharged", full ? kOSBooleanTrue : kOSBooleanFalse);
+  setProperty("AppleRawMaxCapacity", (uint64_t)5000U, 32);
+  setProperty("AppleRawCurrentCapacity", (uint64_t)(pct * 50U), 32);
+  setProperty("DesignCapacity", (uint64_t)5000U, 32);
+  setProperty("Temperature", (uint64_t)2980U, 32);
+  setProperty("AdapterVoltage", (uint64_t)df_vbus_mv, 32);
+  updateStatus();
+}
+
+void DFSmartBattery::pollTimerAction(OSObject *owner, IOTimerEventSource *sender) {
+  DFSmartBattery *b = OSDynamicCast(DFSmartBattery, owner);
+  if (b) {
+    b->fTicks++;
+    b->syncState(false);
+  }
+  if (sender) {
+    sender->setTimeoutMS(5000);
+  }
+}
+
+bool DFSmartBattery::start(IOService *provider) {
+  if (!IOPMPowerSource::start(provider)) {
+    return false;
+  }
+  fWL = NULL;
+  fPollTimer = NULL;
+  fLastPct = 0xFFFFFFFFU;
+  fLastChg = -1;
+  fLastExt = -1;
+  fTicks = 0;
+  setName("AppleSmartBattery");
+  syncState(true);
+  registerService();
+  fWL = IOWorkLoop::workLoop();
+  if (fWL) {
+    fPollTimer = IOTimerEventSource::timerEventSource(
+        this, &DFSmartBattery::pollTimerAction);
+    if (fPollTimer) {
+      fWL->addEventSource(fPollTimer);
+      fPollTimer->setTimeoutMS(3000);
+    }
+  }
+  printf("pwr: DFSmartBattery (IOPMPowerSource) registered\n");
+  return true;
+}
+
+void DFSmartBattery::stop(IOService *provider) {
+  if (fPollTimer) {
+    fPollTimer->cancelTimeout();
+    if (fWL) fWL->removeEventSource(fPollTimer);
+    fPollTimer->release();
+    fPollTimer = NULL;
+  }
+  if (fWL) {
+    fWL->release();
+    fWL = NULL;
+  }
+  IOPMPowerSource::stop(provider);
+}
+
 extern "C" void df_hid_attach(IOService *provider);
 
 extern "C" void df_mfb_attach(IOService *provider) {
   if (!g_ios_lock) {
     g_ios_lock = IOLockAlloc();
+  }
+  if (!g_gpu_lock) {
+    g_gpu_lock = IOLockAlloc();
   }
   IOCoreSurfaceRoot *sr = OSTypeAlloc(IOCoreSurfaceRoot);
   if (sr && sr->init() && sr->attach(provider) && sr->start(provider)) {
@@ -1449,6 +1748,15 @@ extern "C" void df_mfb_attach(IOService *provider) {
     printf("ios: IOAcceleratorES attach failed\n");
     if (acc) {
       acc->release();
+    }
+  }
+  DFSmartBattery *bat = OSTypeAlloc(DFSmartBattery);
+  if (bat && bat->init() && bat->attach(provider) && bat->start(provider)) {
+    printf("pwr: AppleSmartBattery attached\n");
+  } else {
+    printf("pwr: AppleSmartBattery attach failed\n");
+    if (bat) {
+      bat->release();
     }
   }
   df_hid_attach(provider);

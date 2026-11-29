@@ -15,8 +15,20 @@
 #define DFM_TOPCK_PA    0x10000000ULL
 #define DFM_INFRA_PA    0x10001000ULL
 #define DFM_SPM_PA      0x10006000ULL
+#define DFM_SYSIRQ_PA   0x0C53A000ULL   /* mtk-sysirq INT_POL_CTL @ +0x650 (dtb.img) */
 #define DFM_MFGCFG_PA   0x13000000ULL
 #define DFM_GPU_PA      0x13040000ULL
+
+#define DFM_JOB_SPI     276u            /* /mali@13040000 JOB IRQ (active-low level) */
+#define DFM_JOB_INTID   (32u + DFM_JOB_SPI)
+
+extern int df_power_boost_gpu(void);
+extern uint32_t df_power_get_gpu_mhz(void);
+extern void df_gicd_enable_spi(uint32_t intid);
+extern void df_gicd_disable_spi(uint32_t intid);
+extern int thread_wakeup_prim(void *event, int one_thread, int result);
+extern int assert_wait_timeout(void *event, int interruptible, uint32_t interval, uint32_t scale_factor);
+extern int thread_block(void *continuation);
 
 #define SPM_PWR_STATUS      0x180
 #define SPM_PWR_STATUS_2ND  0x184
@@ -57,8 +69,13 @@
 #define L2_PWRON_LO       0x1A0
 #define RESET_COMPLETED   (1u << 8)
 
-static volatile uint32_t *dfm_topck, *dfm_infra, *dfm_spm, *dfm_mfgcfg, *dfm_gpu;
+static volatile uint32_t *dfm_topck, *dfm_infra, *dfm_spm, *dfm_sysirq, *dfm_mfgcfg, *dfm_gpu;
 static int dfm_powered;
+static uint32_t dfm_gpu_id;
+static int dfm_irq_enabled;
+static volatile uint32_t dfm_irq_raw;
+static volatile uint32_t dfm_irq_cnt;
+static volatile uint32_t dfm_irq_spurious;
 
 static inline uint32_t dfm_r(volatile uint32_t *b, unsigned off) {
 	uint32_t v = b[off >> 2];
@@ -127,6 +144,7 @@ dfm_power_on(void)
 		dfm_topck = (volatile uint32_t *)ml_io_map(DFM_TOPCK_PA, 0x1000);
 		dfm_infra = (volatile uint32_t *)ml_io_map(DFM_INFRA_PA, 0x1000);
 		dfm_spm = (volatile uint32_t *)ml_io_map(DFM_SPM_PA, 0x1000);
+		dfm_sysirq = (volatile uint32_t *)ml_io_map(DFM_SYSIRQ_PA, 0x1000);
 		dfm_mfgcfg = (volatile uint32_t *)ml_io_map(DFM_MFGCFG_PA, 0x1000);
 		dfm_gpu = (volatile uint32_t *)ml_io_map(DFM_GPU_PA, 0x4000);
 	}
@@ -134,12 +152,16 @@ dfm_power_on(void)
 		printf("mali: io map failed\n");
 		return -1;
 	}
-	/* GPU clock: mfg_sel <- syspll_d3 (mainpll/3, always running), ungate the mux */
+	/* GPU clock: try full 850 MHz MFGPLL (with MT6358 Vgpu/Vsram verification);
+	 * fall back to syspll_d3 (~364 MHz) if PMIC/PLL boost was unavailable. */
 	uint32_t cfg1 = dfm_r(dfm_topck, 0x50);
-	dfm_w(dfm_topck, 0x58, 0x83);           /* CLK_CFG_1_CLR: mux[1:0] + PDN bit 7 */
-	dfm_w(dfm_topck, 0x54, 0x02);           /* CLK_CFG_1_SET: syspll_d3 */
-	dfm_w(dfm_topck, 0x04, 1u << 4);        /* CLK_CFG_UPDATE: mfg_sel */
-	printf("mali: mfg_sel cfg1 0x%x -> 0x%x\n", cfg1, dfm_r(dfm_topck, 0x50));
+	if (df_power_boost_gpu() != 0) {
+		dfm_w(dfm_topck, 0x58, 0x83);           /* CLK_CFG_1_CLR: mux[1:0] + PDN bit 7 */
+		dfm_w(dfm_topck, 0x54, 0x02);           /* CLK_CFG_1_SET: syspll_d3 */
+		dfm_w(dfm_topck, 0x04, 1u << 4);        /* CLK_CFG_UPDATE: mfg_sel */
+	}
+	printf("mali: mfg_sel cfg1 0x%x -> 0x%x (%u MHz)\n", cfg1, dfm_r(dfm_topck, 0x50),
+	    df_power_get_gpu_mhz());
 
 	dfm_w(dfm_spm, 0x000, (0xB16u << 16) | 1u);   /* POWERON_CONFIG_EN */
 	printf("mali: spm pwr_status 0x%x/0x%x\n", dfm_r(dfm_spm, SPM_PWR_STATUS),
@@ -174,6 +196,7 @@ df_mali_probe(void)
 		}
 	}
 	uint32_t id = dfm_r(dfm_gpu, GPU_ID);
+	dfm_gpu_id = id;
 	printf("mali: GPU_ID 0x%08x (arch %u.%u prod 0x%x rev r%up%u)\n", id,
 	    id >> 28, (id >> 24) & 0xf, id >> 16, (id >> 12) & 0xf, (id >> 4) & 0xf);
 	printf("mali: L2_FEAT 0x%x CORE_FEAT 0x%x TILER_FEAT 0x%x MEM_FEAT 0x%x MMU_FEAT 0x%x\n",
@@ -240,6 +263,7 @@ df_mali_probe(void)
 #define AS_TRANSCFG_HI    0x34
 #define JOB_IRQ_RAWSTAT   0x1000
 #define JOB_IRQ_CLEAR     0x1004
+#define JOB_IRQ_MASK      0x1008
 #define JS1               (0x1800 + 1 * 0x80)
 #define JS_HEAD_LO        0x00
 #define JS_HEAD_HI        0x04
@@ -506,24 +530,133 @@ df_mali_frag(void)
 	}
 }
 
-/* ---------------- Phase 3: GPU compositor for SwapEnd (pre-frame shader from Mesa) ---------------- */
+/* ---------------- Phase 3 & G1: GPU compositor + dynamic MMU + IRQ + G1 submit ---------------- */
 /*
  * df_mali_blob.h (tools/mali_gen, Mesa panfrost v7) holds a pre-frame Draw + RSD + blend + 2 textures +
  * sampler + compiled fragment shader, built for fixed GPU VAs: blob @ DF_MALI_BLOB_VA, iOS SW frame @
  * DF_MALI_SWFB_VA, wallpaper @ DF_MALI_WALL_VA. Here: 4K page tables for those VAs (+ 2 MB identity
- * blocks for the LCD buffer, job memory and tiler heap), then one fragment job per SwapEnd whose
- * framebuffer runs the shader on every pixel (Pre Frame 0 = Always) and writes the LCD directly.
+ * blocks for the LCD buffer, job memory and tiler heap), plus a 512 KB page-table pool for dynamic
+ * IOSurface/texture mappings (window 0x100000000+, 32 MB/slot), SPI 276 JOB IRQ + fence wakeup, and
+ * G1 hardware rect/raw-job submission from DFIOAcceleratorUC.
  */
 extern const uint32_t df_wall_px[];
-static uint8_t dfm_pt[0x14000] __attribute__((aligned(0x4000)));   /* L1 + L2s + L3s (80 KB) */
+#define DFM_PT_BYTES      0x80000u                      /* 512 KB = 128 x 4 KB page tables */
+#define DFM_MAX_SURFS     64u
+#define DFM_DYN_VA_BASE   0x100000000ULL                /* 4 GB mark (inside 35-bit 32 GB VA) */
+#define DFM_DYN_SLOT_SH   25u                           /* 32 MB VA stride per surface slot */
+
+static uint8_t dfm_pt[DFM_PT_BYTES] __attribute__((aligned(0x4000)));
 static unsigned dfm_pt_used;
 static uint64_t dfm_pt_pa;
 static int dfm_comp_state;          /* 0 off, 1 armed (after Ctrl-P), 2 tables built, -1 failed */
 static const uint32_t *dfm_comp_swfb;
 static uint32_t dfm_comp_frames;
+static uint32_t dfm_g1_jobs;
 static int dfm_comp_solid;          /* bisect variant: 0 main, 1 fc, 2 tex64, 3 solid */
 static uint32_t dfm_var_frames;
 static const char *const dfm_var_name[4] = { "main", "fc (frag coord only)", "tex64 (64B strides)", "solid magenta" };
+
+static struct {
+	int mapped;
+	const void *kva;
+	uint32_t size;
+	uint64_t gpu_va;
+} dfm_surfs[DFM_MAX_SURFS];
+
+/* Called from sleh_irq (fix-xcode16.sh) when GIC INTID 308 (Mali JOB SPI 276) fires. */
+void df_mali_job_irq(void);
+void
+df_mali_job_irq(void)
+{
+	if (!dfm_gpu) {
+		return;
+	}
+	uint32_t raw = dfm_r(dfm_gpu, JOB_IRQ_RAWSTAT);
+	dfm_w(dfm_gpu, JOB_IRQ_MASK, 0);
+	if (raw) {
+		dfm_w(dfm_gpu, JOB_IRQ_CLEAR, raw);
+		dfm_irq_raw |= raw;
+		dfm_irq_cnt++;
+		thread_wakeup_prim((void *)&dfm_irq_raw, 0, 0);
+	} else if (++dfm_irq_spurious >= 32) {
+		df_gicd_disable_spi(DFM_JOB_INTID);
+		dfm_irq_enabled = 0;
+	}
+}
+
+static void
+dfm_irq_init(void)
+{
+	if (!dfm_gpu || dfm_irq_enabled) {
+		return;
+	}
+	dfm_w(dfm_gpu, JOB_IRQ_MASK, 0);
+	dfm_w(dfm_gpu, JOB_IRQ_CLEAR, 0xffffffffu);
+	dfm_irq_raw = 0;
+	dfm_irq_spurious = 0;
+	/* Mali JOB SPI 276 is active-low level: invert polarity in mtk-sysirq (0x0c53a650) */
+	if (dfm_sysirq) {
+		unsigned pol_off = 0x650u + (DFM_JOB_SPI / 32u) * 4u;
+		uint32_t bit = 1u << (DFM_JOB_SPI % 32u);
+		dfm_w(dfm_sysirq, pol_off, dfm_r(dfm_sysirq, pol_off) | bit);
+	}
+	df_gicd_enable_spi(DFM_JOB_INTID);
+	dfm_irq_enabled = 1;
+	printf("mali: JOB IRQ SPI %u (INTID %u) armed via mtk-sysirq\n",
+	    DFM_JOB_SPI, DFM_JOB_INTID);
+}
+
+/* Wait for a Mali job slot completion (IRQ sleep with automatic polling fallback). */
+static int
+dfm_wait_job(uint32_t done_bit, uint32_t fail_bit, uint32_t *out_raw)
+{
+	uint32_t mask = done_bit | fail_bit;
+	if (dfm_irq_enabled) {
+		for (int tries = 0; tries < 4; tries++) {
+			int s = ml_set_interrupts_enabled(0);
+			uint32_t raw = dfm_irq_raw | dfm_r(dfm_gpu, JOB_IRQ_RAWSTAT);
+			if (raw & mask) {
+				dfm_irq_raw &= ~mask;
+				dfm_w(dfm_gpu, JOB_IRQ_MASK, 0);
+				dfm_w(dfm_gpu, JOB_IRQ_CLEAR, raw & mask);
+				ml_set_interrupts_enabled(s);
+				*out_raw = raw;
+				return 0;
+			}
+			dfm_w(dfm_gpu, JOB_IRQ_MASK, mask);
+			assert_wait_timeout((void *)&dfm_irq_raw, 0, 50u, 1000000u);
+			ml_set_interrupts_enabled(s);
+			thread_block((void *)0);
+			raw = dfm_irq_raw | dfm_r(dfm_gpu, JOB_IRQ_RAWSTAT);
+			if (raw & mask) {
+				int s2 = ml_set_interrupts_enabled(0);
+				dfm_irq_raw &= ~mask;
+				dfm_w(dfm_gpu, JOB_IRQ_MASK, 0);
+				dfm_w(dfm_gpu, JOB_IRQ_CLEAR, raw & mask);
+				ml_set_interrupts_enabled(s2);
+				*out_raw = raw;
+				return 0;
+			}
+		}
+		dfm_w(dfm_gpu, JOB_IRQ_MASK, 0);
+		if (dfm_irq_cnt == 0) {
+			printf("mali: JOB IRQ not received (cnt=0), using polling fallback\n");
+			dfm_irq_enabled = 0;
+		}
+	}
+	uint32_t raw = 0;
+	for (int i = 0; i < 20000; i++) {
+		raw = dfm_r(dfm_gpu, JOB_IRQ_RAWSTAT);
+		if (raw & mask) {
+			dfm_w(dfm_gpu, JOB_IRQ_CLEAR, raw & mask);
+			*out_raw = raw;
+			return 0;
+		}
+		dfm_udelay(10);
+	}
+	*out_raw = raw;
+	return -1;
+}
 
 static uint64_t *
 dfm_pt_alloc(uint64_t *pa)
@@ -603,6 +736,9 @@ dfm_comp_build(const uint32_t *swfb)
 	dfm_pt_pa = ml_vtophys((vm_offset_t)dfm_pt);
 	for (unsigned i = 0; i < sizeof(dfm_pt); i++) {
 		dfm_pt[i] = 0;
+	}
+	for (unsigned i = 0; i < DFM_MAX_SURFS; i++) {
+		dfm_surfs[i].mapped = 0;
 	}
 	dfm_pt_used = 0x1000;                                  /* L1 lives at offset 0 */
 	uint8_t *blobk = dfm_mem + 0x6000;                     /* 4K-aligned copy of the blob */
@@ -724,19 +860,13 @@ df_mali_compose(const uint32_t *swfb)
 	dfm_w(dfm_gpu, JS0 + JS_CONFIG_NEXT, 0u | (3u << 8) | (3u << 12) | (8u << 16));
 	dfm_w(dfm_gpu, JS0 + JS_COMMAND_NEXT, 1);
 	uint32_t raw = 0;
-	for (int i = 0; i < 20000; i++) {                   /* <= ~200 ms */
-		raw = dfm_r(dfm_gpu, JOB_IRQ_RAWSTAT);
-		if (raw & ((1u << 0) | (1u << 16))) {
-			break;
-		}
-		dfm_udelay(10);
-	}
+	(void)dfm_wait_job(1u << 0, 1u << 16, &raw);
 	uint64_t t2 = mach_absolute_time();
 	dfm_clean(job, 64);
 	int ok = (raw & 1u) && !(raw & (1u << 16)) && job[0] == 1;
 	if (!ok || dfm_comp_frames < 5 || (dfm_comp_frames % 300) == 0) {
-		printf("mali: comp #%u %s raw 0x%x exc 0x%x gfault 0x%x @0x%x | flush %llu us gpu %llu us | mmu 0x%x fault 0x%x @0x%x\n",
-		    dfm_comp_frames, ok ? "ok" : "FAIL", raw, job[0], dfm_r(dfm_gpu, 0x3C), dfm_r(dfm_gpu, 0x40),
+		printf("mali: comp #%u %s raw 0x%x exc 0x%x irq=%u gfault 0x%x @0x%x | flush %llu us gpu %llu us | mmu 0x%x fault 0x%x @0x%x\n",
+		    dfm_comp_frames, ok ? "ok" : "FAIL", raw, job[0], dfm_irq_cnt, dfm_r(dfm_gpu, 0x3C), dfm_r(dfm_gpu, 0x40),
 		    (t1 - t0) / 13, (t2 - t1) / 13,
 		    dfm_r(dfm_gpu, MMU_IRQ_RAWSTAT), dfm_r(dfm_gpu, AS0 + AS_FAULTSTATUS),
 		    dfm_r(dfm_gpu, AS0 + AS_FAULTADDR_LO));
@@ -766,6 +896,7 @@ void df_mali_comp_arm(void);
 void
 df_mali_comp_arm(void)
 {
+	dfm_irq_init();
 	dfm_comp_state = 1;
 	dfm_comp_frames = 0;
 	printf("mali: GPU compositor armed (next SwapEnd draws on the Mali)\n");
@@ -776,4 +907,282 @@ int
 df_mali_is_armed(void)
 {
 	return dfm_comp_state > 0;
+}
+
+/* ---------------- G1: Dynamic Surface Mapping + Hardware Rect / Raw Job Submit ---------------- */
+
+static int
+dfm_ensure_as0_ready(void)
+{
+	if (!dfm_gpu || !dfm_powered) {
+		return -1;
+	}
+	if (dfm_comp_state == 2) {
+		return 0;
+	}
+	/* If compositor tables are not built yet, build minimal AS0 tables now */
+	if (dfm_comp_swfb) {
+		if (dfm_comp_build(dfm_comp_swfb) == 0) {
+			dfm_comp_state = 2;
+			return 0;
+		}
+		return -1;
+	}
+	dfm_pt_pa = ml_vtophys((vm_offset_t)dfm_pt);
+	if (!dfm_pt_pa) {
+		return -1;
+	}
+	for (unsigned i = 0; i < sizeof(dfm_pt); i++) {
+		dfm_pt[i] = 0;
+	}
+	for (unsigned i = 0; i < DFM_MAX_SURFS; i++) {
+		dfm_surfs[i].mapped = 0;
+	}
+	dfm_pt_used = 0x1000;
+	int e = 0;
+	e |= dfm_map_block_gb(DFM_FB_PA);
+	e |= dfm_map_block_gb(ml_vtophys((vm_offset_t)dfm_mem));
+	e |= dfm_map_block_gb(ml_vtophys((vm_offset_t)dfm_heap));
+	if (e) {
+		return -1;
+	}
+	dfm_clean(dfm_pt, dfm_pt_used);
+	uint64_t transcfg = 6ULL | ((uint64_t)(55 - 35) << 6) | (1ULL << 24);
+	dfm_w(dfm_gpu, AS0 + AS_TRANSTAB_LO, (uint32_t)dfm_pt_pa);
+	dfm_w(dfm_gpu, AS0 + AS_TRANSTAB_HI, (uint32_t)(dfm_pt_pa >> 32));
+	dfm_w(dfm_gpu, AS0 + AS_MEMATTR_LO, 0x4C4C4C4Cu);
+	dfm_w(dfm_gpu, AS0 + AS_MEMATTR_HI, 0x4C4C4C4Cu);
+	dfm_w(dfm_gpu, AS0 + AS_TRANSCFG_LO, (uint32_t)transcfg);
+	dfm_w(dfm_gpu, AS0 + AS_TRANSCFG_HI, (uint32_t)(transcfg >> 32));
+	if (dfm_as_cmd(1 /* UPDATE */)) {
+		return -1;
+	}
+	return dfm_as_cmd(4 /* FLUSH_PT */);
+}
+
+int df_mali_unmap_surface(uint32_t sid);
+int df_mali_map_surface(uint32_t sid, const void *kva, uint32_t alloc_size, uint64_t *out_gpu_va);
+int
+df_mali_map_surface(uint32_t sid, const void *kva, uint32_t alloc_size, uint64_t *out_gpu_va)
+{
+	if (!out_gpu_va || dfm_ensure_as0_ready() != 0) {
+		return -1;
+	}
+	if (sid == 0) {
+		*out_gpu_va = DFM_FB_PA;
+		return 0;
+	}
+	if (sid >= DFM_MAX_SURFS || !kva || alloc_size == 0 || alloc_size > (1u << DFM_DYN_SLOT_SH)) {
+		return -2;
+	}
+	uint64_t gpu_va = DFM_DYN_VA_BASE + ((uint64_t)sid << DFM_DYN_SLOT_SH);
+	if (dfm_surfs[sid].mapped && dfm_surfs[sid].kva == kva && dfm_surfs[sid].size == alloc_size) {
+		*out_gpu_va = gpu_va;
+		return 0;
+	}
+	if (dfm_surfs[sid].mapped) {
+		(void)df_mali_unmap_surface(sid);
+	}
+	if (dfm_map_kva(gpu_va, kva, alloc_size) != 0) {
+		printf("mali: map_surface sid=%u sz=%u OOM in PT pool (%u/%u KB)\n",
+		    sid, alloc_size, dfm_pt_used >> 10, DFM_PT_BYTES >> 10);
+		return -3;
+	}
+	dfm_clean(dfm_pt, dfm_pt_used);
+	if (dfm_as_cmd(4 /* FLUSH_PT */) != 0) {
+		return -4;
+	}
+	dfm_surfs[sid].mapped = 1;
+	dfm_surfs[sid].kva = kva;
+	dfm_surfs[sid].size = alloc_size;
+	dfm_surfs[sid].gpu_va = gpu_va;
+	*out_gpu_va = gpu_va;
+	return 0;
+}
+
+int df_mali_unmap_surface(uint32_t sid);
+int
+df_mali_unmap_surface(uint32_t sid)
+{
+	if (sid == 0 || sid >= DFM_MAX_SURFS || !dfm_surfs[sid].mapped || !dfm_gpu) {
+		return 0;
+	}
+	uint64_t gpu_va = dfm_surfs[sid].gpu_va;
+	uint32_t len = dfm_surfs[sid].size;
+	uint64_t *l1 = (uint64_t *)dfm_pt;
+	for (uint64_t off = 0; off < len; off += 0x1000) {
+		uint64_t va = gpu_va + off;
+		uint64_t e1 = l1[va >> 30];
+		if ((e1 & 3) != 3) continue;
+		uint64_t *l2 = (uint64_t *)(dfm_pt + ((e1 & 0x0000fffffffff000ULL) - dfm_pt_pa));
+		uint64_t e2 = l2[(va >> 21) & 511];
+		if ((e2 & 3) != 3) continue;
+		uint64_t *l3 = (uint64_t *)(dfm_pt + ((e2 & 0x0000fffffffff000ULL) - dfm_pt_pa));
+		l3[(va >> 12) & 511] = 0;
+	}
+	dfm_surfs[sid].mapped = 0;
+	dfm_surfs[sid].kva = 0;
+	dfm_surfs[sid].size = 0;
+	dfm_clean(dfm_pt, dfm_pt_used);
+	(void)dfm_as_cmd(4 /* FLUSH_PT */);
+	return 0;
+}
+
+/*
+ * G1 hardware-accelerated pixel-exact solid-color filled rectangle on Mali-G52 JS0.
+ * Uses Bifrost v7 MFBD bounding box (bound_min/bound_max) + Empty Tile Write Enable
+ * to write ARGB8888 straight into either LCD FB (target_gpu_va == DFM_FB_PA) or any
+ * 4K-mapped IOSurface (target_kva != NULL -> cache cleaned/invalidated around GPU job).
+ */
+int df_mali_fill_rect(uint64_t target_gpu_va, uint32_t fb_w, uint32_t fb_h,
+    uint32_t fb_stride, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
+    uint32_t argb, void *target_kva, uint32_t target_alloc_sz);
+int
+df_mali_fill_rect(uint64_t target_gpu_va, uint32_t fb_w, uint32_t fb_h,
+    uint32_t fb_stride, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
+    uint32_t argb, void *target_kva, uint32_t target_alloc_sz)
+{
+	if (!dfm_gpu || !dfm_powered || dfm_ensure_as0_ready() != 0) {
+		return -1;
+	}
+	if (fb_w == 0 || fb_h == 0 || fb_w > 8192 || fb_h > 8192 || fb_stride < fb_w * 4) {
+		return -2;
+	}
+	if (x >= fb_w || y >= fb_h || w == 0 || h == 0) {
+		return 0; /* clipped empty rect */
+	}
+	if (w > fb_w - x) w = fb_w - x;
+	if (h > fb_h - y) h = fb_h - y;
+
+	uint64_t base = ml_vtophys((vm_offset_t)dfm_mem);
+	uint64_t heap = ml_vtophys((vm_offset_t)dfm_heap);
+	uint32_t *job   = (uint32_t *)(dfm_mem + 0x5800);
+	uint32_t *fbd   = (uint32_t *)(dfm_mem + 0x5900);
+	uint32_t *rt    = fbd + 32;
+	uint32_t *tctx  = (uint32_t *)(dfm_mem + 0x5C00);
+	uint32_t *theap = (uint32_t *)(dfm_mem + 0x5E00);
+	uint16_t *sloc  = (uint16_t *)(dfm_mem + 0x5F00);
+	for (unsigned i = 0x5800; i < 0x6000; i++) {
+		dfm_mem[i] = 0;
+	}
+	for (int i = 0; i < 64; i++) {
+		sloc[i] = 128;
+	}
+	uint64_t tctx_pa = base + 0x5C00, theap_pa = base + 0x5E00, sloc_pa = base + 0x5F00;
+	theap[1] = 0x40000;
+	theap[2] = (uint32_t)heap;  theap[3] = (uint32_t)(heap >> 32);
+	theap[4] = (uint32_t)heap;  theap[5] = (uint32_t)(heap >> 32);
+	theap[6] = (uint32_t)(heap + 0x40000);  theap[7] = (uint32_t)((heap + 0x40000) >> 32);
+	tctx[2] = 0x28;
+	tctx[3] = (fb_w - 1u) | ((fb_h - 1u) << 16);
+	tctx[6] = (uint32_t)theap_pa;  tctx[7] = (uint32_t)(theap_pa >> 32);
+
+	uint32_t max_x = x + w - 1u;
+	uint32_t max_y = y + h - 1u;
+	fbd[4]  = (uint32_t)sloc_pa;  fbd[5] = (uint32_t)(sloc_pa >> 32);
+	fbd[8]  = (fb_w - 1u) | ((fb_h - 1u) << 16);
+	fbd[9]  = x | (y << 16);
+	fbd[10] = max_x | (max_y << 16);
+	fbd[11] = (8u << 9) | (1u << 24);                   /* 16x16 tiles, 1 RT, 1 KB/tile */
+	fbd[12] = (1u << 29);                               /* Empty Tile Write Enable */
+	fbd[14] = (uint32_t)tctx_pa;  fbd[15] = (uint32_t)(tctx_pa >> 32);
+
+	rt[0] = (1u << 26);                                 /* internal format R8G8B8A8 */
+	rt[1] = 1u | (19u << 3) | (2u << 8) |
+	    ((2u | (1u << 3) | (0u << 6) | (3u << 9)) << 16) | (1u << 31);
+	rt[8]  = (uint32_t)target_gpu_va;  rt[9] = (uint32_t)(target_gpu_va >> 32);
+	rt[10] = fb_stride;
+	rt[11] = fb_stride * fb_h;
+	uint32_t r = (argb >> 16) & 0xffu;
+	uint32_t g = (argb >> 8) & 0xffu;
+	uint32_t b = argb & 0xffu;
+	uint32_t a = (argb >> 24) & 0xffu;
+	rt[12] = r | (g << 8) | (b << 16) | (a << 24);
+
+	job[4]  = 1u | (9u << 1) | (1u << 16);              /* 64-bit FRAGMENT, index 1 */
+	job[8]  = (x >> 4) | ((y >> 4) << 16);
+	job[9]  = (max_x >> 4) | ((max_y >> 4) << 16);
+	uint64_t fbptr = (base + 0x5900) | 1u;
+	job[10] = (uint32_t)fbptr;  job[11] = (uint32_t)(fbptr >> 32);
+
+	/* Clean CPU cache lines of target rect before GPU writes non-cacheably */
+	if (target_kva && target_alloc_sz) {
+		uint64_t row_off = (uint64_t)y * fb_stride;
+		uint64_t row_len = (uint64_t)h * fb_stride;
+		if (row_off < target_alloc_sz) {
+			if (row_off + row_len > target_alloc_sz) {
+				row_len = target_alloc_sz - row_off;
+			}
+			dfm_clean((const uint8_t *)target_kva + row_off, row_len);
+		}
+	}
+	dfm_clean(dfm_mem + 0x5800, 0x800);
+
+	dfm_w(dfm_gpu, JOB_IRQ_CLEAR, 0xffffffffu);
+	uint64_t job_pa = base + 0x5800;
+	dfm_w(dfm_gpu, JS0 + JS_HEAD_NEXT_LO, (uint32_t)job_pa);
+	dfm_w(dfm_gpu, JS0 + JS_HEAD_NEXT_HI, (uint32_t)(job_pa >> 32));
+	dfm_w(dfm_gpu, JS0 + JS_AFFINITY_NEXT_LO, 0x3);
+	dfm_w(dfm_gpu, JS0 + JS_AFFINITY_NEXT_HI, 0);
+	dfm_w(dfm_gpu, JS0 + JS_CONFIG_NEXT, 0u | (3u << 8) | (3u << 12) | (8u << 16));
+	dfm_w(dfm_gpu, JS0 + JS_COMMAND_NEXT, 1);
+
+	uint32_t raw = 0;
+	int wrc = dfm_wait_job(1u << 0, 1u << 16, &raw);
+	dfm_clean(job, 64);
+	if (target_kva && target_alloc_sz) {
+		uint64_t row_off = (uint64_t)y * fb_stride;
+		uint64_t row_len = (uint64_t)h * fb_stride;
+		if (row_off < target_alloc_sz) {
+			if (row_off + row_len > target_alloc_sz) {
+				row_len = target_alloc_sz - row_off;
+			}
+			dfm_clean((const uint8_t *)target_kva + row_off, row_len);
+		}
+	}
+	dfm_g1_jobs++;
+	int ok = (wrc == 0) && (raw & 1u) && !(raw & (1u << 16)) && job[0] == 1;
+	if (!ok || dfm_g1_jobs <= 5) {
+		printf("mali: G1 fill_rect #%u %s (%u,%u %ux%u argb=0x%08x va=0x%llx) raw=0x%x exc=0x%x\n",
+		    dfm_g1_jobs, ok ? "ok" : "FAIL", x, y, w, h, argb, target_gpu_va, raw, job[0]);
+	}
+	return ok ? 0 : -5;
+}
+
+/* G2 helper: submit an arbitrary GPU-mapped descriptor chain on JS0 (frag) or JS1 (vertex/tiler). */
+int df_mali_submit_raw(uint64_t job_va, uint32_t slot, uint32_t *out_raw);
+int
+df_mali_submit_raw(uint64_t job_va, uint32_t slot, uint32_t *out_raw)
+{
+	if (!dfm_gpu || !dfm_powered || dfm_ensure_as0_ready() != 0 || slot > 1u || !job_va) {
+		return -1;
+	}
+	unsigned js = (slot == 0u) ? JS0 : JS1;
+	uint32_t done_bit = 1u << slot;
+	uint32_t fail_bit = 1u << (16u + slot);
+	dfm_w(dfm_gpu, JOB_IRQ_CLEAR, done_bit | fail_bit);
+	dfm_w(dfm_gpu, js + JS_HEAD_NEXT_LO, (uint32_t)job_va);
+	dfm_w(dfm_gpu, js + JS_HEAD_NEXT_HI, (uint32_t)(job_va >> 32));
+	dfm_w(dfm_gpu, js + JS_AFFINITY_NEXT_LO, 0x3);
+	dfm_w(dfm_gpu, js + JS_AFFINITY_NEXT_HI, 0);
+	dfm_w(dfm_gpu, js + JS_CONFIG_NEXT, 0u | (3u << 8) | (3u << 12) | (8u << 16));
+	dfm_w(dfm_gpu, js + JS_COMMAND_NEXT, 1);
+	uint32_t raw = 0;
+	int rc = dfm_wait_job(done_bit, fail_bit, &raw);
+	if (out_raw) *out_raw = raw;
+	return (rc == 0 && (raw & done_bit) && !(raw & fail_bit)) ? 0 : -2;
+}
+
+void df_mali_get_stats(uint32_t *gpu_id, uint32_t *gpu_mhz, uint32_t *armed,
+    uint32_t *irq_cnt, uint32_t *comp_frames, uint32_t *g1_jobs);
+void
+df_mali_get_stats(uint32_t *gpu_id, uint32_t *gpu_mhz, uint32_t *armed,
+    uint32_t *irq_cnt, uint32_t *comp_frames, uint32_t *g1_jobs)
+{
+	if (gpu_id)      *gpu_id      = dfm_gpu_id;
+	if (gpu_mhz)     *gpu_mhz     = df_power_get_gpu_mhz();
+	if (armed)       *armed       = (uint32_t)(dfm_comp_state > 0 ? dfm_comp_state : 0);
+	if (irq_cnt)     *irq_cnt     = dfm_irq_cnt;
+	if (comp_frames) *comp_frames = dfm_comp_frames;
+	if (g1_jobs)     *g1_jobs     = dfm_g1_jobs;
 }

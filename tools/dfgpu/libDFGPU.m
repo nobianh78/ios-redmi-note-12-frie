@@ -90,14 +90,14 @@ struct DFGpuBatchBuf {
 
 typedef void (*fn_draw_elements)(void *ctx, uint32_t mode, uint32_t count,
     const void *indices, const void *verts, uint64_t a5, uint64_t a6, uint64_t a7);
-typedef void (*fn_copy_rects)(void *ctx, void *a1, void *a2, void *a3, uint64_t a4);
-typedef void (*fn_del_surf)(void *ctx, void *surf);
-typedef void (*fn_bind_surf)(void *ctx, void *surf);
+typedef uint64_t (*fn_copy_rects)(void *ctx, void *a1, void *a2, void *a3, uint64_t a4);
+typedef uint64_t (*fn_del_surf)(void *ctx, void *surf);
+typedef uint64_t (*fn_bind_surf)(void *ctx, void *surf);
 typedef void (*fn_blur_surface)(void *ctx, void *surf, void *params, void *a3, float s0, float s1);
-typedef void (*fn_clear)(void *ctx, const void *rect, const void *color);
-typedef void (*fn_set_surf)(void *ctx, void *surf);
-typedef void (*fn_flush)(void *ctx);
-typedef void (*fn_set_dst)(void *ctx, void *base, int64_t stride, uint32_t bpp,
+typedef uint64_t (*fn_clear)(void *ctx, const void *rect, const void *color);
+typedef uint64_t (*fn_set_surf)(void *ctx, void *surf);
+typedef uint64_t (*fn_flush)(void *ctx);
+typedef uint64_t (*fn_set_dst)(void *ctx, void *base, int64_t stride, uint32_t bpp,
     void *a4, int64_t a5, int32_t x, int32_t y, int32_t w, int32_t h);
 
 static fn_draw_elements orig_draw_elements;
@@ -219,12 +219,18 @@ static void dfgpu_flush_batch(void)
         g_gpu_frag_us += res[2];
     } else {
         g_gpu_err_cnt++;
-        if (g_log && g_gpu_err_cnt <= 6) {
-            fprintf(g_log, "DFGPU: batch err #%u kr=0x%x rc=%lld n=%u dst=%ux%u bpr=%u va=0x%llx\n",
+        if (g_gpu_err_cnt <= 6) {
+            if (g_log) {
+                fprintf(g_log, "DFGPU: batch err #%u kr=0x%x rc=%lld n=%u dst=%ux%u bpr=%u va=0x%llx\n",
+                        g_gpu_err_cnt, kr, (long long)res[3], n,
+                        g_batch_dst_w, g_batch_dst_h, g_batch_dst_bpr,
+                        (unsigned long long)g_batch_dst_va);
+                fflush(g_log);
+            }
+            fprintf(stderr, "DFGPU: batch err #%u kr=0x%x rc=%lld n=%u dst=%ux%u bpr=%u va=0x%llx\n",
                     g_gpu_err_cnt, kr, (long long)res[3], n,
                     g_batch_dst_w, g_batch_dst_h, g_batch_dst_bpr,
                     (unsigned long long)g_batch_dst_va);
-            fflush(g_log);
         }
         if (g_gpu_err_cnt >= 6) {
             g_gpu_disabled = 1;
@@ -595,22 +601,22 @@ static void hook_draw_no_a7(void *ctx, uint32_t mode, uint32_t count,
     g_cpu_draw_us_acc += (now_us() - t0);
 }
 
-static void hook_copy_rects(void *ctx, void *a1, void *a2, void *a3, uint64_t a4)
+static uint64_t hook_copy_rects(void *ctx, void *a1, void *a2, void *a3, uint64_t a4)
 {
     dfgpu_flush_batch();
-    orig_copy_rects(ctx, a1, a2, a3, a4);
+    return orig_copy_rects(ctx, a1, a2, a3, a4);
 }
 
-static void hook_del_surf(void *ctx, void *surf)
+static uint64_t hook_del_surf(void *ctx, void *surf)
 {
     dfgpu_flush_batch();
-    orig_del_surf(ctx, surf);
+    return orig_del_surf(ctx, surf);
 }
 
-static void hook_bind_surf(void *ctx, void *surf)
+static uint64_t hook_bind_surf(void *ctx, void *surf)
 {
     dfgpu_flush_batch();
-    orig_bind_surf(ctx, surf);
+    return orig_bind_surf(ctx, surf);
 }
 
 static void hook_blur_surface(void *ctx, void *surf, void *params, void *a3, float s0, float s1)
@@ -622,49 +628,53 @@ static void hook_blur_surface(void *ctx, void *surf, void *params, void *a3, flo
     g_blur_us_acc += (now_us() - t0);
 }
 
-static void hook_clear(void *ctx, const void *rect, const void *color)
+static uint64_t hook_clear(void *ctx, const void *rect, const void *color)
 {
     dfgpu_flush_batch();
     g_cnt_clear++;
     uint64_t t0 = now_us();
-    orig_clear(ctx, rect, color);
+    uint64_t r = orig_clear(ctx, rect, color);
     g_clear_us_acc += (now_us() - t0);
+    return r;
 }
 
-static void hook_set_surf(void *ctx, void *surf)
+static uint64_t hook_set_surf(void *ctx, void *surf)
 {
     dfgpu_flush_batch();
-    orig_set_surf(ctx, surf);
-    if (ctx) {
+    uint64_t r = orig_set_surf(ctx, surf);
+    if (ctx && r) {
+        if (!g_mali_ready) {
+            dfgpu_check_mali_ready();
+        }
         int32_t w = *(int32_t *)((uint8_t *)ctx + 0x73c) - *(int32_t *)((uint8_t *)ctx + 0x738);
         int32_t h = *(int32_t *)((uint8_t *)ctx + 0x744) - *(int32_t *)((uint8_t *)ctx + 0x740);
         if (w >= 1000 && h >= 2000) {
             g_frames++;
-            dfgpu_check_mali_ready();
             if (g_frames == 2 || g_frames == 5 || g_frames == 15 || (g_frames % 50) == 0) {
                 dfgpu_log_stats("FRAME");
             }
         }
     }
+    return r;
 }
 
-static void hook_flush(void *ctx)
+static uint64_t hook_flush(void *ctx)
 {
     dfgpu_flush_batch();
-    orig_flush(ctx);
+    return orig_flush(ctx);
 }
 
-static void hook_ret_flush(void *ctx)
+static uint64_t hook_ret_flush(uint64_t x0)
 {
-    (void)ctx;
     if (g_batch_cnt) dfgpu_flush_batch();
+    return x0;
 }
 
-static void hook_set_dst(void *ctx, void *base, int64_t stride, uint32_t bpp,
+static uint64_t hook_set_dst(void *ctx, void *base, int64_t stride, uint32_t bpp,
     void *a4, int64_t a5, int32_t x, int32_t y, int32_t w, int32_t h)
 {
     dfgpu_flush_batch();
-    orig_set_dst(ctx, base, stride, bpp, a4, a5, x, y, w, h);
+    return orig_set_dst(ctx, base, stride, bpp, a4, a5, x, y, w, h);
 }
 
 __attribute__((constructor))

@@ -839,8 +839,9 @@ static void run_battery_bridge_loop(void)
                     int full = [d[@"FullyCharged"] boolValue] ? 1 : 0;
                     if (pct < 1) pct = 1;
                     if (pct > 100) pct = 100;
-                    // Force republish on first 5 ticks (so SpringBoard catches it after launch) or any change
-                    if (ticks < 5 || pct != last_pct || chg != last_chg || ext != last_ext || full != last_full) {
+                    int dp = (last_pct < 0) ? 100 : abs(pct - last_pct);
+                    // Republish on first 4 ticks, any charging/plug state change, or >=2% battery delta
+                    if (ticks < 4 || dp >= 2 || chg != last_chg || ext != last_ext || full != last_full) {
                         uint64_t tr_state = ((uint64_t)(pct & 0x7f) << 56) |
                                             (chg ? (1ULL << 22) : 0ULL) |
                                             (full ? (1ULL << 23) : 0ULL) |
@@ -855,7 +856,7 @@ static void run_battery_bridge_loop(void)
                         if (ext != last_ext) {
                             notify_post("com.apple.springboard.pluggedin");
                         }
-                        if (ticks == 0 || pct != last_pct || chg != last_chg || ext != last_ext) {
+                        if (ticks == 0 || dp >= 2 || chg != last_chg || ext != last_ext) {
                             out([NSString stringWithFormat:@"battbridge: pct=%d%% chg=%d ext=%d full=%d", pct, chg, ext, full]);
                         }
                         last_pct = pct; last_chg = chg; last_ext = ext; last_full = full;

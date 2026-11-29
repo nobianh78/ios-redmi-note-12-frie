@@ -66,6 +66,8 @@ struct DFIOSurfaceSlot {
   int32_t refcnt;
   IOBufferMemoryDescriptor *md;
   uint32_t *kva;
+  task_t owner_task;
+  mach_vm_address_t owner_uva;
 };
 
 static DFIOSurfaceSlot g_ios_surfaces[DF_IOS_MAX_SURFACES];
@@ -483,6 +485,8 @@ struct DFPinnedUserBuf {
   bool is_target;
 };
 
+static DFPinnedUserBuf g_g2_pins[DF_GPU_G2_MAX_PIN];
+
 static int df_pin_and_map_user(task_t utask, DFPinnedUserBuf *pins,
                                uint32_t *npins, bool *pt_dirty,
                                uint64_t uva, uint32_t len, bool is_tgt,
@@ -758,12 +762,58 @@ IOReturn DFIOAcceleratorUC::externalMethod(uint32_t selector,
       IOLockUnlock(g_ios_lock);
     }
 
-    DFPinnedUserBuf pins[DF_GPU_G2_MAX_PIN];
+    DFPinnedUserBuf *pins = g_g2_pins;
     uint32_t npins = 0;
     bool pt_dirty = false;
     task_t utask = fTask ? fTask : current_task();
 
     const DFGpuQuadIn *qin = (const DFGpuQuadIn *)(in_ptr + sizeof(DFGpuQuadBatchHeader));
+    /* Fast-path: recognize backboardd IOSurface user VAs (e.g. sid=1 1080x2400 FB) before
+     * taking g_gpu_lock so Mali reuses permanent AS0 mappings with zero pin/unpin overhead. */
+    uint32_t src_ios_sid[DF_GPU_G2_MAX_QUADS];
+    const void *src_ios_kva[DF_GPU_G2_MAX_QUADS];
+    uint32_t src_ios_sz[DF_GPU_G2_MAX_QUADS];
+    if (g_ios_lock) {
+      IOLockLock(g_ios_lock);
+      if (dst_is_user) {
+        for (uint32_t s = 1; s < DF_IOS_MAX_SURFACES; s++) {
+          DFIOSurfaceSlot *sl = &g_ios_surfaces[s];
+          if (sl->in_use && sl->kva && sl->owner_task == utask &&
+              sl->owner_uva == (mach_vm_address_t)hdr->dst_user_va &&
+              sl->alloc_size >= fb_sz) {
+            dst_is_user = false;
+            sid = s;
+            fb_kva = sl->kva;
+            fb_sz = sl->alloc_size;
+            break;
+          }
+        }
+      }
+      for (uint32_t i = 0; i < hdr->quad_count; i++) {
+        src_ios_sid[i] = 0;
+        src_ios_kva[i] = NULL;
+        src_ios_sz[i] = 0;
+        if (qin[i].kind != 0U && qin[i].src_sid == DF_GPU_SID_USER_VA && qin[i].src_user_va) {
+          uint64_t slen = (uint64_t)qin[i].src_bpr * (uint64_t)qin[i].src_h;
+          for (uint32_t s = 1; s < DF_IOS_MAX_SURFACES; s++) {
+            DFIOSurfaceSlot *sl = &g_ios_surfaces[s];
+            if (sl->in_use && sl->kva && sl->owner_task == utask &&
+                sl->owner_uva == (mach_vm_address_t)qin[i].src_user_va &&
+                (uint64_t)sl->alloc_size >= slen) {
+              src_ios_sid[i] = s;
+              src_ios_kva[i] = sl->kva;
+              src_ios_sz[i] = sl->alloc_size;
+              break;
+            }
+          }
+        }
+      }
+      IOLockUnlock(g_ios_lock);
+    } else {
+      bzero(src_ios_sid, sizeof(src_ios_sid));
+      bzero(src_ios_kva, sizeof(src_ios_kva));
+      bzero(src_ios_sz, sizeof(src_ios_sz));
+    }
     uint64_t target_va = 0;
     uint32_t tiler_us = 0, frag_us = 0;
     uint64_t cleaned_mask = 0;
@@ -802,6 +852,29 @@ IOReturn DFIOAcceleratorUC::externalMethod(uint32_t selector,
             qd->src_h = DF_WALL_H;
             qd->src_bpr = DF_WALL_W * 4U;
             qd->src_fmt = 0U;
+          } else if (ssid == DF_GPU_SID_USER_VA && src_ios_sid[i] != 0U) {
+            uint32_t msid = src_ios_sid[i];
+            const void *skva = src_ios_kva[i];
+            uint32_t ssz = src_ios_sz[i];
+            uint64_t sva = 0;
+            if (skva && df_mali_map_surface(msid, skva, ssz, &sva) == 0) {
+              qd->src_gpu_va = sva;
+              qd->src_w = qin[i].src_w;
+              qd->src_h = qin[i].src_h;
+              qd->src_bpr = qin[i].src_bpr;
+              if (!(cleaned_mask & (1ULL << msid))) {
+                cleaned_mask |= (1ULL << msid);
+                uint64_t clen = (uint64_t)qin[i].src_bpr * (uint64_t)qin[i].src_h;
+                if (clen > ssz) clen = ssz;
+                for (uintptr_t ca = (uintptr_t)skva & ~63UL; ca < (uintptr_t)skva + clen; ca += 64) {
+                  __asm__ volatile("dc cvac, %0" ::"r"(ca) : "memory");
+                }
+                __asm__ volatile("dsb sy" ::: "memory");
+              }
+            } else {
+              rc = -24;
+              break;
+            }
           } else if (ssid == DF_GPU_SID_USER_VA) {
             uint64_t slen = (uint64_t)qin[i].src_bpr * (uint64_t)qin[i].src_h;
             uint64_t sva = 0;
@@ -1561,6 +1634,8 @@ IOReturn DFCoreSurfaceUC::mapSlotLocked(uint32_t sid,
     }
     fMaps[sid] = m;
     fMapAddr[sid] = m->getAddress();
+    g_ios_surfaces[sid].owner_task = t;
+    g_ios_surfaces[sid].owner_uva = fMapAddr[sid];
   }
   fMapRef[sid]++;
   *out_va = fMapAddr[sid];
@@ -2003,6 +2078,7 @@ void DFSmartBattery::syncState(bool force) {
   uint32_t pct = df_batt_pct;
   if (pct > 100U) pct = 100U;
   uint32_t mv = df_batt_mv ? df_batt_mv : 4000U;
+  if (pct < 2U && mv >= 3350U) pct = 2U;
   int32_t ma = df_ichg_ma;
   int chg = df_batt_charging ? 1 : 0;
   int ext = df_batt_ext_conn ? 1 : 0;
@@ -2024,7 +2100,7 @@ void DFSmartBattery::syncState(bool force) {
   setCycleCount(1U);
   setTimeRemaining(-1);
   setAtWarnLevel(pct <= 20U && !chg);
-  setAtCriticalLevel(pct <= 5U && !chg);
+  setAtCriticalLevel(mv < 3250U && !chg);
   setProperty("FullyCharged", full ? kOSBooleanTrue : kOSBooleanFalse);
   setProperty("CapacityEstimated", kOSBooleanFalse);
   setProperty("AdapterInfo", (uint64_t)0U, 32);

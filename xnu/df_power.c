@@ -591,9 +591,9 @@ dfp_pick_iinlim(uint8_t r0b, uint8_t *out_ichg)
 		/* Hardware BC1.2 D+/D- shorted = wall charger DCP / HVDCP */
 		iinlim = 0x26u; /* 100 + 38*50 = 2000 mA */
 		ichg   = 0x1Cu; /* 28 * 64 = 1792 mA */
-	} else if (vbus_stat == 2u || vbus_stat == 5u || vbus_stat == 6u ||
-	           ((r0b & 0x04u) && dfp_no_usb_ticks >= 2u)) {
-		/* Wall adapter / CDP / dumb 5V USB-C brick (no PC USB enumeration for >= 10s) */
+	} else if (vbus_stat == 2u || vbus_stat == 6u ||
+	           ((r0b & 0x04u) && dfp_no_usb_ticks >= 4u)) {
+		/* Wall adapter / CDP / dumb 5V USB-C brick (no PC USB enumeration for >= 20s) */
 		iinlim = 0x1Cu; /* 100 + 28*50 = 1500 mA */
 		ichg   = 0x18u; /* 24 * 64 = 1536 mA */
 	}
@@ -737,6 +737,14 @@ dfp_thread(void *arg __unused, int wait __unused)
 	printf("pwr: clocks A55=%u MHz A75=%u MHz CCI=%u MHz MFG=%u MHz\n",
 	    dfp_pll_read_mhz(PLL_ARMLL_CON1), dfp_pll_read_mhz(PLL_ARMBL_CON1),
 	    dfp_pll_read_mhz(PLL_CCI_CON1), dfp_pll_read_mhz(PLL_MFG_CON1));
+
+	/* Auto-arm Mali-G52 GPU immediately after PMIC boost so it is live before backboardd starts */
+	{
+		extern volatile int df_mali_auto_arm;
+		if (df_mali_auto_arm == 0) {
+			df_mali_auto_arm = 1;
+		}
+	}
 
 	/* 2. Probe SYV690 charger on I2C6 @ 0x6a */
 	dfp_i2c6_init();

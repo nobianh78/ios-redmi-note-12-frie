@@ -197,6 +197,7 @@ pack_rsd_pair(unsigned off, const struct compiled_fs *fs, int blend_over)
             .alpha_dst_factor = PIPE_BLENDFACTOR_INV_SRC_ALPHA,
             .color_mask = 0xf,
          };
+         cfg.load_destination = true;
          cfg.internal.mode = MALI_BLEND_MODE_FIXED_FUNCTION;
          pan_blend_to_fixed_function_equation(eq, &cfg.equation);
       } else {
@@ -650,6 +651,73 @@ main(int argc, char **argv)
    fprintf(f, "#define DF_G2_TILER_DRAW_OFF     %u\n", tiler_draw_off);
    fprintf(f, "#define DF_G2_TILER_TCTX_OFF     %u\n", tiler_tctx_off);
    fprintf(f, "#define DF_G2_BGRA_FMT_HW        0x%08xU\n", bgra.hw);
+   /* Measure exact byte offsets of pointer fields inside DRAW & TEXTURE via canary packing */
+   {
+      uint8_t d0[128], d1[128];
+      struct { const char *name; int which; } probes[] = {
+         {"DF_G2_DRAW_OFF_POS",  0}, {"DF_G2_DRAW_OFF_UBO",  1},
+         {"DF_G2_DRAW_OFF_TEX",  2}, {"DF_G2_DRAW_OFF_SAMP", 3},
+         {"DF_G2_DRAW_OFF_PUSH", 4}, {"DF_G2_DRAW_OFF_RSD",  5},
+         {"DF_G2_DRAW_OFF_VP",   6}, {"DF_G2_DRAW_OFF_TLS",  7},
+      };
+      for (unsigned p = 0; p < 8; p++) {
+         memset(d0, 0, sizeof(d0)); memset(d1, 0, sizeof(d1));
+         pan_pack(d0, DRAW, cfg) { cfg.clean_fragment_write = true; }
+         pan_pack(d1, DRAW, cfg) {
+            cfg.clean_fragment_write = true;
+            uint64_t k = 0x1122334455667700ULL;
+            if (p == 0) cfg.position = k;
+            if (p == 1) cfg.uniform_buffers = k;
+            if (p == 2) cfg.textures = k;
+            if (p == 3) cfg.samplers = k;
+            if (p == 4) cfg.push_uniforms = k;
+            if (p == 5) cfg.state = k;
+            if (p == 6) cfg.viewport = k;
+            if (p == 7) cfg.thread_storage = k;
+         }
+         unsigned found = 999;
+         for (unsigned b = 0; b + 8 <= pan_size(DRAW); b += 4) {
+            if (memcmp(d0 + b, d1 + b, 8) != 0) { found = b; break; }
+         }
+         assert(found < 128);
+         fprintf(f, "#define %-24s %u\n", probes[p].name, found);
+      }
+      /* Emit reference 32B TEXTURE template (linear BGRA8888 2D) */
+      uint8_t t_tmpl[32];
+      memset(t_tmpl, 0, sizeof(t_tmpl));
+      pan_pack(t_tmpl, TEXTURE, cfg) {
+         cfg.dimension = MALI_TEXTURE_DIMENSION_2D;
+         cfg.format = bgra.hw;
+         cfg.width = 1;
+         cfg.height = 1;
+         cfg.swizzle = 0 | (1 << 3) | (2 << 6) | (3 << 9);
+         cfg.texel_ordering = MALI_TEXTURE_LAYOUT_LINEAR;
+         cfg.levels = 1;
+         cfg.array_size = 1;
+         cfg.sample_count = 1;
+      }
+      fprintf(f, "static const uint32_t df_g2_tex_tmpl[8] = {");
+      for (unsigned i = 0; i < 8; i++) {
+         uint32_t w; memcpy(&w, t_tmpl + i * 4, 4);
+         fprintf(f, "%s0x%08xU", i ? ", " : "", w);
+      }
+      fprintf(f, "};\n");
+      /* Also emit exact TILER_CONTEXT template (hierarchy_mask=0x28, single-sampled) */
+      uint8_t tc_tmpl[128];
+      memset(tc_tmpl, 0, sizeof(tc_tmpl));
+      pan_pack(tc_tmpl, TILER_CONTEXT, cfg) {
+         cfg.hierarchy_mask = 0x28;
+         cfg.fb_width = 1080;
+         cfg.fb_height = 2400;
+         cfg.sample_pattern = MALI_SAMPLE_PATTERN_SINGLE_SAMPLED;
+      }
+      fprintf(f, "static const uint32_t df_g2_tctx_tmpl[16] = {");
+      for (unsigned i = 0; i < 16; i++) {
+         uint32_t w; memcpy(&w, tc_tmpl + i * 4, 4);
+         fprintf(f, "%s0x%08xU", i ? ", " : "", w);
+      }
+      fprintf(f, "};\n");
+   }
    emit_push_table(f, "PRELOAD", &fs_preload);
    emit_push_table(f, "SOLID",   &fs_solid);
    emit_push_table(f, "TEX",     &fs_tex);

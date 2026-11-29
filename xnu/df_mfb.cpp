@@ -133,6 +133,7 @@ extern "C" volatile int df_batt_ext_conn;
 extern "C" volatile int df_batt_full;
 
 static IOLock *g_gpu_lock = NULL;
+static IOLock *g_g2_io_lock = NULL;
 
 /* G1 userspace GPU command buffer structs (DFIOAcceleratorUC sel 0x103) */
 #define DF_GPU_MAGIC        0x44464731U /* "DFG1" */
@@ -574,6 +575,9 @@ IOReturn DFIOAcceleratorUC::externalMethod(uint32_t selector,
   if (!g_gpu_lock) {
     g_gpu_lock = IOLockAlloc();
   }
+  if (!g_g2_io_lock) {
+    g_g2_io_lock = IOLockAlloc();
+  }
   if (selector == 0x100U) { /* DF_GPU_GET_INFO */
     uint32_t gid = 0, mhz = 0, armed = 0, irqs = 0, frames = 0, jobs = 0;
     df_mali_get_stats(&gid, &mhz, &armed, &irqs, &frames, &jobs);
@@ -700,6 +704,10 @@ IOReturn DFIOAcceleratorUC::externalMethod(uint32_t selector,
     return (last_rc == 0) ? kIOReturnSuccess : kIOReturnError;
   }
   if (selector == 0x104U) { /* DF_GPU_SUBMIT_QUADS (Stage G2/G4 batched Tiler+Fragment + OOL + user-VA) */
+    if (!g_gpu_lock || !g_g2_io_lock) {
+      return kIOReturnNotReady;
+    }
+    IOLockLock(g_g2_io_lock);
     const uint8_t *in_ptr = NULL;
     size_t in_sz = 0;
     if (a->structureInput && a->structureInputSize >= sizeof(DFGpuQuadBatchHeader)) {
@@ -708,23 +716,34 @@ IOReturn DFIOAcceleratorUC::externalMethod(uint32_t selector,
     } else if (a->structureInputDescriptor) {
       IOByteCount dsz = a->structureInputDescriptor->getLength();
       if (dsz < sizeof(DFGpuQuadBatchHeader) || dsz > sizeof(g_g2_inbuf)) {
+        IOLockUnlock(g_g2_io_lock);
         return kIOReturnBadArgument;
       }
-      if (a->structureInputDescriptor->readBytes(0, g_g2_inbuf, dsz) != dsz) {
+      if (a->structureInputDescriptor->prepare() != kIOReturnSuccess) {
+        IOLockUnlock(g_g2_io_lock);
+        return kIOReturnVMError;
+      }
+      IOByteCount got = a->structureInputDescriptor->readBytes(0, g_g2_inbuf, dsz);
+      a->structureInputDescriptor->complete();
+      if (got != dsz) {
+        IOLockUnlock(g_g2_io_lock);
         return kIOReturnBadArgument;
       }
       in_ptr = g_g2_inbuf;
       in_sz = (size_t)dsz;
     } else {
+      IOLockUnlock(g_g2_io_lock);
       return kIOReturnBadArgument;
     }
     const DFGpuQuadBatchHeader *hdr = (const DFGpuQuadBatchHeader *)in_ptr;
     if (hdr->magic != DF_GPU_G2_MAGIC || hdr->quad_count == 0 ||
         hdr->quad_count > DF_GPU_G2_MAX_QUADS) {
+      IOLockUnlock(g_g2_io_lock);
       return kIOReturnBadArgument;
     }
     size_t need = sizeof(DFGpuQuadBatchHeader) + (size_t)hdr->quad_count * sizeof(DFGpuQuadIn);
     if (in_sz < need) {
+      IOLockUnlock(g_g2_io_lock);
       return kIOReturnBadArgument;
     }
     uint32_t sid = hdr->target_sid;
@@ -735,10 +754,12 @@ IOReturn DFIOAcceleratorUC::externalMethod(uint32_t selector,
       if (!hdr->dst_user_va || hdr->dst_w == 0 || hdr->dst_h == 0 ||
           hdr->dst_w > 8192 || hdr->dst_h > 8192 || hdr->dst_bpr < hdr->dst_w * 4U ||
           (hdr->dst_bpr & 63U) != 0) {
+        IOLockUnlock(g_g2_io_lock);
         return kIOReturnBadArgument;
       }
       uint64_t calc = (uint64_t)hdr->dst_bpr * (uint64_t)hdr->dst_h;
       if (calc == 0 || calc > (16u * 1024u * 1024u)) {
+        IOLockUnlock(g_g2_io_lock);
         return kIOReturnBadArgument;
       }
       fb_w = hdr->dst_w;
@@ -747,11 +768,13 @@ IOReturn DFIOAcceleratorUC::externalMethod(uint32_t selector,
       fb_sz = (uint32_t)calc;
     } else if (sid != 0) {
       if (sid >= DF_IOS_MAX_SURFACES || !g_ios_lock) {
+        IOLockUnlock(g_g2_io_lock);
         return kIOReturnBadArgument;
       }
       IOLockLock(g_ios_lock);
       if (!g_ios_surfaces[sid].in_use || !g_ios_surfaces[sid].kva) {
         IOLockUnlock(g_ios_lock);
+        IOLockUnlock(g_g2_io_lock);
         return kIOReturnNotFound;
       }
       fb_kva = g_ios_surfaces[sid].kva;
@@ -969,6 +992,7 @@ IOReturn DFIOAcceleratorUC::externalMethod(uint32_t selector,
     if (a->scalarOutputCount >= 2) a->scalarOutput[1] = tiler_us;
     if (a->scalarOutputCount >= 3) a->scalarOutput[2] = frag_us;
     if (a->scalarOutputCount >= 4) a->scalarOutput[3] = (uint64_t)(int64_t)rc;
+    IOLockUnlock(g_g2_io_lock);
     return (rc == 0) ? kIOReturnSuccess : kIOReturnError;
   }
   return kIOReturnUnsupported;
@@ -2197,6 +2221,9 @@ extern "C" void df_mfb_attach(IOService *provider) {
   }
   if (!g_gpu_lock) {
     g_gpu_lock = IOLockAlloc();
+  }
+  if (!g_g2_io_lock) {
+    g_g2_io_lock = IOLockAlloc();
   }
   IOCoreSurfaceRoot *sr = OSTypeAlloc(IOCoreSurfaceRoot);
   if (sr && sr->init() && sr->attach(provider) && sr->start(provider)) {

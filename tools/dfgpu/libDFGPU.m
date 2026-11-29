@@ -90,10 +90,12 @@ struct DFGpuBatchBuf {
 
 typedef void (*fn_draw_elements)(void *ctx, uint32_t mode, uint32_t count,
     const void *indices, const void *verts, uint64_t a5, uint64_t a6, uint64_t a7);
-typedef uint64_t (*fn_copy_rects)(void *ctx, void *a1, void *a2, void *a3, uint64_t a4);
+typedef uint64_t (*fn_copy_rects)(void *ctx, uint64_t a1, uint64_t a2, uint64_t a3,
+    uint64_t a4, uint64_t a5, uint64_t a6, uint64_t a7);
 typedef uint64_t (*fn_del_surf)(void *ctx, void *surf);
 typedef uint64_t (*fn_bind_surf)(void *ctx, void *surf);
-typedef void (*fn_blur_surface)(void *ctx, void *surf, void *params, void *a3, float s0, float s1);
+typedef uint64_t (*fn_blur_surface)(void *ctx, void *surf, void *params, void *a3,
+    uint64_t a4, uint64_t a5, uint64_t a6, uint64_t a7, float s0, float s1);
 typedef uint64_t (*fn_clear)(void *ctx, const void *rect, const void *color);
 typedef uint64_t (*fn_set_surf)(void *ctx, void *surf);
 typedef uint64_t (*fn_flush)(void *ctx);
@@ -601,10 +603,11 @@ static void hook_draw_no_a7(void *ctx, uint32_t mode, uint32_t count,
     g_cpu_draw_us_acc += (now_us() - t0);
 }
 
-static uint64_t hook_copy_rects(void *ctx, void *a1, void *a2, void *a3, uint64_t a4)
+static uint64_t hook_copy_rects(void *ctx, uint64_t a1, uint64_t a2, uint64_t a3,
+    uint64_t a4, uint64_t a5, uint64_t a6, uint64_t a7)
 {
     dfgpu_flush_batch();
-    return orig_copy_rects(ctx, a1, a2, a3, a4);
+    return orig_copy_rects(ctx, a1, a2, a3, a4, a5, a6, a7);
 }
 
 static uint64_t hook_del_surf(void *ctx, void *surf)
@@ -619,13 +622,15 @@ static uint64_t hook_bind_surf(void *ctx, void *surf)
     return orig_bind_surf(ctx, surf);
 }
 
-static void hook_blur_surface(void *ctx, void *surf, void *params, void *a3, float s0, float s1)
+static uint64_t hook_blur_surface(void *ctx, void *surf, void *params, void *a3,
+    uint64_t a4, uint64_t a5, uint64_t a6, uint64_t a7, float s0, float s1)
 {
     dfgpu_flush_batch();
     g_cnt_blur++;
     uint64_t t0 = now_us();
-    orig_blur_surface(ctx, surf, params, a3, s0, s1);
+    uint64_t r = orig_blur_surface(ctx, surf, params, a3, a4, a5, a6, a7, s0, s1);
     g_blur_us_acc += (now_us() - t0);
+    return r;
 }
 
 static uint64_t hook_clear(void *ctx, const void *rect, const void *color)

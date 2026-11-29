@@ -214,6 +214,7 @@ df_mali_probe(void)
 	}
 
 	/* soft reset */
+	dfm_as0_inited = 0;
 	dfm_w(dfm_gpu, GPU_IRQ_MASK, 0);
 	dfm_w(dfm_gpu, GPU_IRQ_CLEAR, 0xffffffffu);
 	dfm_w(dfm_gpu, GPU_COMMAND, 1);         /* SOFT_RESET */
@@ -558,6 +559,7 @@ static uint8_t dfm_g2_heap[0x80000] __attribute__((aligned(0x4000)));   /* 512 K
 static unsigned dfm_pt_used;
 static uint64_t dfm_pt_pa;
 static int dfm_comp_state;          /* 0 off, 1 armed (after Ctrl-P), 2 tables built, -1 failed */
+static int dfm_as0_inited;          /* 1 once AS0 + static G2/MMIO/FB/wallpaper page tables are built */
 static const uint32_t *dfm_comp_swfb;
 static uint32_t dfm_comp_frames;
 static uint32_t dfm_g1_jobs;
@@ -740,17 +742,14 @@ dfm_map_kva(uint64_t va, const void *kva, uint64_t len)
 	return 0;
 }
 
+static int dfm_ensure_as0_ready(void);
+
 static int
 dfm_comp_build(const uint32_t *swfb)
 {
-	dfm_pt_pa = ml_vtophys((vm_offset_t)dfm_pt);
-	for (unsigned i = 0; i < sizeof(dfm_pt); i++) {
-		dfm_pt[i] = 0;
+	if (dfm_ensure_as0_ready() != 0) {
+		return -1;
 	}
-	for (unsigned i = 0; i < DFM_MAX_SURFS; i++) {
-		dfm_surfs[i].mapped = 0;
-	}
-	dfm_pt_used = 0x1000;                                  /* L1 lives at offset 0 */
 	uint8_t *blobk = dfm_mem + 0x6000;                     /* 4K-aligned copy of the blob */
 	for (unsigned i = 0; i < 0x2000; i++) {
 		blobk[i] = 0;
@@ -770,19 +769,9 @@ dfm_comp_build(const uint32_t *swfb)
 		}
 		s_build_logs++;
 	}
-	for (unsigned i = 0; i < sizeof(dfm_g2_blob_k); i++) {
-		dfm_g2_blob_k[i] = (i < DF_MALI_G2_BLOB_SIZE) ? df_mali_g2_blob[i] : 0;
-	}
 	int e = 0;
 	e |= dfm_map_kva(DF_MALI_BLOB_VA, blobk, 0x2000);
-	e |= dfm_map_kva(DF_MALI_G2_VA, dfm_g2_blob_k, sizeof(dfm_g2_blob_k));
-	e |= dfm_map_kva(DFM_G2_WORK_VA, dfm_g2_work, sizeof(dfm_g2_work));
-	e |= dfm_map_kva(DFM_G2_HEAP_VA, dfm_g2_heap, sizeof(dfm_g2_heap));
 	e |= dfm_map_kva(DF_MALI_SWFB_VA, swfb, (uint64_t)DFM_SW_STRIDE * DFM_SW_H); /* native 1080x2400 @ 4352 B */
-	e |= dfm_map_kva(DF_MALI_WALL_VA, df_wall_px, 544ULL * 1200 * 4);
-	e |= dfm_map_block_gb(DFM_FB_PA);
-	e |= dfm_map_block_gb(ml_vtophys((vm_offset_t)dfm_mem));
-	e |= dfm_map_block_gb(ml_vtophys((vm_offset_t)dfm_heap));
 	{
 		static unsigned s_tbl_logs = 0;
 		if (e || s_tbl_logs++ < 5) {
@@ -795,13 +784,8 @@ dfm_comp_build(const uint32_t *swfb)
 	}
 	dfm_clean(dfm_pt, dfm_pt_used);
 	dfm_clean(dfm_mem, sizeof(dfm_mem));
-	dfm_clean(dfm_g2_blob_k, sizeof(dfm_g2_blob_k));
-	dfm_w(dfm_gpu, AS0 + AS_TRANSTAB_LO, (uint32_t)dfm_pt_pa);
-	dfm_w(dfm_gpu, AS0 + AS_TRANSTAB_HI, (uint32_t)(dfm_pt_pa >> 32));
-	if (dfm_as_cmd(1 /* UPDATE */)) {
-		return -1;
-	}
-	return dfm_as_cmd(4 /* FLUSH_PT */);
+	dfm_w(dfm_gpu, MMU_IRQ_CLEAR, 0xffffffffu);
+	return dfm_as_cmd(1 /* UPDATE */);
 }
 
 /* Called from SwapEnd (df_mfb.cpp). 0 = GPU drew the frame, -1 = use the CPU path. */
@@ -881,12 +865,17 @@ df_mali_compose(const uint32_t *swfb)
 	uint64_t t2 = mach_absolute_time();
 	dfm_clean(job, 64);
 	int ok = (raw & 1u) && !(raw & (1u << 16)) && job[0] == 1;
+	uint32_t mmu_st = dfm_r(dfm_gpu, MMU_IRQ_RAWSTAT);
 	if (!ok || dfm_comp_frames < 5 || (dfm_comp_frames % 300) == 0) {
 		printf("mali: comp #%u %s raw 0x%x exc 0x%x irq=%u gfault 0x%x @0x%x | flush %llu us gpu %llu us | mmu 0x%x fault 0x%x @0x%x\n",
 		    dfm_comp_frames, ok ? "ok" : "FAIL", raw, job[0], dfm_irq_cnt, dfm_r(dfm_gpu, 0x3C), dfm_r(dfm_gpu, 0x40),
 		    (t1 - t0) / 13, (t2 - t1) / 13,
-		    dfm_r(dfm_gpu, MMU_IRQ_RAWSTAT), dfm_r(dfm_gpu, AS0 + AS_FAULTSTATUS),
+		    mmu_st, dfm_r(dfm_gpu, AS0 + AS_FAULTSTATUS),
 		    dfm_r(dfm_gpu, AS0 + AS_FAULTADDR_LO));
+	}
+	if (!ok || mmu_st != 0) {
+		dfm_w(dfm_gpu, MMU_IRQ_CLEAR, 0xffffffffu);
+		(void)dfm_as_cmd(1 /* UPDATE */);
 	}
 	dfm_comp_frames++;
 
@@ -934,16 +923,8 @@ dfm_ensure_as0_ready(void)
 	if (!dfm_gpu || !dfm_powered) {
 		return -1;
 	}
-	if (dfm_comp_state == 2) {
+	if (dfm_as0_inited) {
 		return 0;
-	}
-	/* If compositor tables are not built yet, build minimal AS0 tables now */
-	if (dfm_comp_swfb) {
-		if (dfm_comp_build(dfm_comp_swfb) == 0) {
-			dfm_comp_state = 2;
-			return 0;
-		}
-		return -1;
 	}
 	dfm_pt_pa = ml_vtophys((vm_offset_t)dfm_pt);
 	if (!dfm_pt_pa) {
@@ -982,7 +963,8 @@ dfm_ensure_as0_ready(void)
 	if (dfm_as_cmd(1 /* UPDATE */)) {
 		return -1;
 	}
-	return dfm_as_cmd(4 /* FLUSH_PT */);
+	dfm_as0_inited = 1;
+	return 0;
 }
 
 int df_mali_unmap_surface(uint32_t sid);
@@ -1014,7 +996,7 @@ df_mali_map_surface(uint32_t sid, const void *kva, uint32_t alloc_size, uint64_t
 		return -3;
 	}
 	dfm_clean(dfm_pt, dfm_pt_used);
-	if (dfm_as_cmd(4 /* FLUSH_PT */) != 0) {
+	if (dfm_as_cmd(1 /* UPDATE */) != 0) {
 		return -4;
 	}
 	dfm_surfs[sid].mapped = 1;
@@ -1049,7 +1031,7 @@ df_mali_unmap_surface(uint32_t sid)
 	dfm_surfs[sid].kva = 0;
 	dfm_surfs[sid].size = 0;
 	dfm_clean(dfm_pt, dfm_pt_used);
-	(void)dfm_as_cmd(4 /* FLUSH_PT */);
+	(void)dfm_as_cmd(1 /* UPDATE */);
 	return 0;
 }
 
@@ -1245,7 +1227,7 @@ df_mali_flush_pt(void)
 		return -1;
 	}
 	dfm_clean(dfm_pt, dfm_pt_used);
-	return dfm_as_cmd(4 /* FLUSH_PT */);
+	return dfm_as_cmd(1 /* UPDATE */);
 }
 
 /* ---------------- G2: Bifrost v7 Batched Tiler + Fragment 2D/2.5D Quad Pipeline ---------------- */
@@ -1533,6 +1515,8 @@ df_mali_submit_quads(uint64_t target_gpu_va, uint32_t fb_w, uint32_t fb_h,
 		    count, raw_t, exc_t, dfm_r(dfm_gpu, JS1 + JS_STATUS),
 		    dfm_r(dfm_gpu, MMU_IRQ_RAWSTAT), dfm_r(dfm_gpu, AS0 + AS_FAULTSTATUS),
 		    dfm_r(dfm_gpu, AS0 + AS_FAULTADDR_HI), dfm_r(dfm_gpu, AS0 + AS_FAULTADDR_LO));
+		dfm_w(dfm_gpu, MMU_IRQ_CLEAR, 0xffffffffu);
+		(void)dfm_as_cmd(1 /* UPDATE */);
 		return -10;
 	}
 
@@ -1561,13 +1545,18 @@ df_mali_submit_quads(uint64_t target_gpu_va, uint32_t fb_w, uint32_t fb_h,
 	if (out_tiler_us) *out_tiler_us = t_us;
 	if (out_frag_us)  *out_frag_us  = f_us;
 	int ok_f = (rc_f == 0) && (raw_f & 1u) && !(raw_f & (1u << 16)) && (fj[0] == 1u);
+	uint32_t mmu_st = dfm_r(dfm_gpu, MMU_IRQ_RAWSTAT);
 	dfm_g2_batches++;
 	if (!ok_f || dfm_g2_batches <= 8) {
 		printf("mali: G2 batch #%u %s quads=%u tiler=%u us frag=%u us raw_f=0x%x exc_f=0x%x irq=%u js0=0x%x mmu=0x%x fault=0x%x @0x%x%08x\n",
 		    dfm_g2_batches, ok_f ? "ok" : "FAIL", count, t_us, f_us, raw_f, fj[0], dfm_irq_cnt,
-		    dfm_r(dfm_gpu, JS0 + JS_STATUS), dfm_r(dfm_gpu, MMU_IRQ_RAWSTAT),
+		    dfm_r(dfm_gpu, JS0 + JS_STATUS), mmu_st,
 		    dfm_r(dfm_gpu, AS0 + AS_FAULTSTATUS), dfm_r(dfm_gpu, AS0 + AS_FAULTADDR_HI),
 		    dfm_r(dfm_gpu, AS0 + AS_FAULTADDR_LO));
+	}
+	if (!ok_f || mmu_st != 0) {
+		dfm_w(dfm_gpu, MMU_IRQ_CLEAR, 0xffffffffu);
+		(void)dfm_as_cmd(1 /* UPDATE */);
 	}
 	return ok_f ? 0 : -11;
 }

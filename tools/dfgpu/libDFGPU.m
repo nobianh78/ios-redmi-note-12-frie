@@ -122,6 +122,7 @@ static FILE *g_log;
 static int g_mali_ready;
 static int g_gpu_disabled;
 static uint32_t g_gpu_err_cnt;
+static uint32_t g_gpu_consec_err;
 
 static struct DFGpuBatchBuf g_batch;
 static uint32_t g_batch_cnt;
@@ -135,7 +136,7 @@ static uint64_t g_cpu_draws, g_cpu_draw_us_acc, g_cnt_blur, g_blur_us_acc, g_cnt
 static uint64_t g_skip_dst_aln, g_skip_tex_aln, g_skip_shader, g_skip_blend, g_skip_fmt, g_skip_other;
 static uint64_t g_staged_tex, g_staged_dst, g_staged_hit;
 static uint64_t g_skip_bm_hist[64], g_skip_bm_ovf, g_skip_sh_hist[32];
-static uint32_t g_blur_log_cnt;
+static uint32_t g_blur_log_cnt, g_daln_log_cnt, g_taln_log_cnt;
 static uint8_t *g_tex_stage, *g_dst_stage;
 static uint32_t g_tex_stage_sz, g_dst_stage_sz, g_tex_stage_off;
 static int g_batch_dst_staged;
@@ -281,24 +282,37 @@ static void dfgpu_flush_batch(void)
         g_gpu_us_acc += dt;
         g_gpu_tiler_us += res[1];
         g_gpu_frag_us += res[2];
+        g_gpu_consec_err = 0;
     } else {
         g_gpu_err_cnt++;
-        if (g_gpu_err_cnt <= 6) {
+        g_gpu_consec_err++;
+        if (g_gpu_err_cnt <= 8) {
             if (g_log) {
-                fprintf(g_log, "DFGPU: batch err #%u kr=0x%x rc=%lld n=%u dst=%ux%u bpr=%u va=0x%llx stg=%d\n",
-                        g_gpu_err_cnt, kr, (long long)res[3], n,
+                fprintf(g_log, "DFGPU: batch err #%u (consec=%u) kr=0x%x n=%u dst=%ux%u bpr=%u va=0x%llx stg=%d dirty=(%d,%d)-(%d,%d)\n",
+                        g_gpu_err_cnt, g_gpu_consec_err, kr, n,
                         g_batch_dst_w, g_batch_dst_h, submit_bpr,
-                        (unsigned long long)g_batch_dst_va, dst_staged);
+                        (unsigned long long)g_batch_dst_va, dst_staged,
+                        g_dirty_x0, g_dirty_y0, g_dirty_x1, g_dirty_y1);
+                for (uint32_t qi = 0; qi < n && qi < 4U; qi++) {
+                    const struct DFGpuQuadIn *qd = &g_batch.quads[qi];
+                    fprintf(g_log, "DFGPU:   q[%u] k=%u fl=0x%x sid=0x%x fmt=%u %ux%u bpr=%u uva=0x%llx sc=(%u,%u)-(%u,%u) p=(%.1f,%.1f)-(%.1f,%.1f)\n",
+                            qi, qd->kind, qd->flags, qd->src_sid, qd->src_fmt,
+                            qd->src_w, qd->src_h, qd->src_bpr, (unsigned long long)qd->src_user_va,
+                            qd->sc_x0, qd->sc_y0, qd->sc_x1, qd->sc_y1,
+                            (double)qd->pos[0], (double)qd->pos[1], (double)qd->pos[6], (double)qd->pos[7]);
+                }
                 fflush(g_log);
             }
-            fprintf(stderr, "DFGPU: batch err #%u kr=0x%x rc=%lld n=%u dst=%ux%u bpr=%u va=0x%llx stg=%d\n",
-                    g_gpu_err_cnt, kr, (long long)res[3], n,
-                    g_batch_dst_w, g_batch_dst_h, submit_bpr,
-                    (unsigned long long)g_batch_dst_va, dst_staged);
+            if (g_gpu_err_cnt <= 3) {
+                fprintf(stderr, "DFGPU: batch err #%u (consec=%u) kr=0x%x n=%u dst=%ux%u bpr=%u va=0x%llx stg=%d\n",
+                        g_gpu_err_cnt, g_gpu_consec_err, kr, n,
+                        g_batch_dst_w, g_batch_dst_h, submit_bpr,
+                        (unsigned long long)g_batch_dst_va, dst_staged);
+            }
         }
-        if (g_gpu_err_cnt >= 6) {
+        if (g_gpu_consec_err >= 8) {
             g_gpu_disabled = 1;
-            if (g_log) { fprintf(g_log, "DFGPU: too many GPU errors, falling back to CPU\n"); fflush(g_log); }
+            if (g_log) { fprintf(g_log, "DFGPU: %u consecutive GPU errors, falling back to CPU\n", g_gpu_consec_err); fflush(g_log); }
         }
     }
     g_tex_stage_off = 0;
@@ -354,7 +368,7 @@ static int try_gpu_draw_elements(void *ctx, uint32_t mode, uint32_t count,
     uint8_t *state = *(uint8_t **)(c + 0x10);
     if (!state) { g_skip_other++; return 0; }
 
-    /* Destination check: 32-bit BGRA, no separate mask plane; stage non-64B dst when <= 2 MB */
+    /* Destination check: 32-bit BGRA, no separate mask plane; stage non-64B dst when <= 11 MB */
     uint8_t *dst_ptr = *(uint8_t **)(c + 0x710);
     uint8_t *dst_msk = *(uint8_t **)(c + 0x718);
     int64_t dst_stride_s = *(int64_t *)(c + 0x720);
@@ -385,6 +399,12 @@ static int try_gpu_draw_elements(void *ctx, uint32_t mode, uint32_t count,
         uint32_t dst_abpr = ((uint32_t)dw * 4U + 63U) & ~63U;
         uint64_t dst_asz = (uint64_t)dst_abpr * (uint64_t)dh;
         if (!g_dst_stage || dst_asz == 0 || dst_asz > g_dst_stage_sz) {
+            if (g_log && g_daln_log_cnt < 5) {
+                fprintf(g_log, "DFGPU: skip_daln #%u dst=%dx%d bpr=%u va=0x%llx asz=%llu\n",
+                        g_daln_log_cnt, dw, dh, dst_bpr, (unsigned long long)dst_va, (unsigned long long)dst_asz);
+                fflush(g_log);
+                g_daln_log_cnt++;
+            }
             g_skip_dst_aln++;
             return 0;
         }
@@ -402,8 +422,8 @@ static int try_gpu_draw_elements(void *ctx, uint32_t mode, uint32_t count,
         return 0;
     }
 
-    /* Skip special per-context color blend/matrix overrides */
-    if ((state[0x1b1] & 1U) != 0) {
+    /* Skip special per-context color blend/matrix overrides except OPQ (bm==1 is no-op in QC) */
+    if ((state[0x1b1] & 1U) != 0 && bm != 1) {
         g_skip_bm_ovf++;
         g_skip_blend++;
         return 0;
@@ -479,9 +499,15 @@ static int try_gpu_draw_elements(void *ctx, uint32_t mode, uint32_t count,
         tex_abpr = (row_bytes + 63U) & ~63U;
         tex_asz = (uint64_t)tex_abpr * (uint64_t)tex_h;
         tex_needs_stage = ((tex_bpr & 63U) != 0 || (tex_va & 63ULL) != 0 ||
-                           (g_tex_stage && tex_asz <= (64U * 1024U))) ? 1 : 0;
+                           (g_tex_stage && tex_asz <= (256U * 1024U))) ? 1 : 0;
         if (tex_needs_stage && (!g_tex_stage || tex_asz == 0 || tex_asz > g_tex_stage_sz)) {
             if ((tex_bpr & 63U) != 0 || (tex_va & 63ULL) != 0) {
+                if (g_log && g_taln_log_cnt < 5) {
+                    fprintf(g_log, "DFGPU: skip_taln #%u tex=%ux%u bpr=%u va=0x%llx asz=%llu\n",
+                            g_taln_log_cnt, tex_w, tex_h, tex_bpr, (unsigned long long)tex_va, (unsigned long long)tex_asz);
+                    fflush(g_log);
+                    g_taln_log_cnt++;
+                }
                 g_skip_tex_aln++;
                 return 0;
             }

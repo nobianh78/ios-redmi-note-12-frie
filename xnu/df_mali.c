@@ -549,7 +549,7 @@ extern const uint32_t df_wall_px[];
 #define DFM_USER_MAX_SLOTS 64u
 #define DFM_USER_VA_BASE  0x200000000ULL                /* 8 GB mark: scratch user-VA slots 0..63 (16 MB/slot) */
 #define DFM_USER_SLOT_SH  24u                           /* 16 MB VA stride per user-VA slot */
-#define DFM_STAGE_VA      0x180000000ULL                /* 6 GB mark: permanent G4.3 staging buffer (up to 8 MB) */
+#define DFM_STAGE_VA      0x180000000ULL                /* 6 GB mark: permanent G4.4 staging buffer (up to 16 MB) */
 
 static const void *dfm_stage_kva;
 static uint32_t dfm_stage_sz;
@@ -1240,7 +1240,7 @@ int df_mali_map_stage(const void *kva, uint32_t alloc_size, uint64_t *out_gpu_va
 int
 df_mali_map_stage(const void *kva, uint32_t alloc_size, uint64_t *out_gpu_va)
 {
-	if (!kva || !out_gpu_va || alloc_size == 0 || alloc_size > (8u * 1024u * 1024u) ||
+	if (!kva || !out_gpu_va || alloc_size == 0 || alloc_size > (16u * 1024u * 1024u) ||
 	    dfm_ensure_as0_ready() != 0) {
 		return -1;
 	}
@@ -1367,8 +1367,8 @@ df_mali_submit_quads(uint64_t target_gpu_va, uint32_t fb_w, uint32_t fb_h,
 		pvp[0] = 0u; pvp[1] = 0u;
 		pvp[2] = fbw_f32; pvp[3] = fbh_f32;
 		pvp[4] = 0u; pvp[5] = 0x3f800000u; /* 1.0f */
-		pvp[6] = dirty_x0 | (dirty_y0 << 16);
-		pvp[7] = dirty_x1 | (dirty_y1 << 16);
+		pvp[6] = 0u;
+		pvp[7] = (fb_w - 1u) | ((fb_h - 1u) << 16);
 
 		uint32_t *ppos = (uint32_t *)(wm + 0x7C0);
 		ppos[0]  = 0u;      ppos[1]  = 0u;      ppos[2]  = 0x3f000000u; ppos[3]  = 0x3f800000u;
@@ -1460,7 +1460,10 @@ df_mali_submit_quads(uint64_t target_gpu_va, uint32_t fb_w, uint32_t fb_h,
 		dfm_put64(draw, DF_G2_DRAW_OFF_VP,   qva + 0x180ULL); /* viewport */
 		dfm_put64(draw, DF_G2_DRAW_OFF_TLS,  DF_G2_TLS);      /* thread_storage */
 
-		if (q->kind != 0u && q->src_gpu_va && q->src_w > 0 && q->src_h > 0) {
+		if (q->kind != 0u) {
+			if (!q->src_gpu_va || q->src_w == 0 || q->src_h == 0 || q->src_bpr < q->src_w) {
+				return -3;
+			}
 			uint32_t *srf = (uint32_t *)(qb + 0x1C0);
 			dfm_put64((uint8_t *)srf, 0, q->src_gpu_va);
 			srf[2] = q->src_bpr;

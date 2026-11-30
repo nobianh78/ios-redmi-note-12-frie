@@ -165,10 +165,10 @@ struct DFGpuSubmitHeader {
 #define DF_GPU_SID_WALL      0xFFFFFFFFU /* built-in 544x1200 wallpaper @ 0x30000000 */
 #define DF_GPU_SID_USER_VA   0xFFFFFFFEU /* caller user-space buffer pinned via fTask */
 #define DF_GPU_SID_STAGE     0xFFFFFFFDU /* permanent 4 MB GPU texture staging offset */
-#define DF_GPU_SID_STAGE_DST 0xFFFFFFFCU /* permanent 2 MB GPU destination staging area */
+#define DF_GPU_SID_STAGE_DST 0xFFFFFFFCU /* permanent 11 MB GPU destination staging area */
 #define DF_GPU_STAGE_TEX_SZ  (4u * 1024u * 1024u)
 #define DF_GPU_STAGE_DST_OFF DF_GPU_STAGE_TEX_SZ
-#define DF_GPU_STAGE_DST_SZ  (2u * 1024u * 1024u)
+#define DF_GPU_STAGE_DST_SZ  (11u * 1024u * 1024u)
 #define DF_GPU_STAGE_TOTAL   (DF_GPU_STAGE_TEX_SZ + DF_GPU_STAGE_DST_SZ)
 #define DF_GPU_G2_MAX_PIN    64U
 #define DF_GPU_G2_MAX_PAGES  4096U       /* 16 MB max single surface */
@@ -717,7 +717,7 @@ IOReturn DFIOAcceleratorUC::externalMethod(uint32_t selector,
     if (a->scalarOutputCount >= 2) a->scalarOutput[1] = (uint64_t)(int64_t)last_rc;
     return (last_rc == 0) ? kIOReturnSuccess : kIOReturnError;
   }
-  if (selector == 0x105U) { /* DF_GPU_MAP_STAGE: map shared 6 MB GPU staging buffer into caller */
+  if (selector == 0x105U) { /* DF_GPU_MAP_STAGE: map shared 15 MB GPU staging buffer into caller */
     IOLockLock(g_g2_io_lock);
     if (!g_gpu_stage_md) {
       IOBufferMemoryDescriptor *md = IOBufferMemoryDescriptor::inTaskWithOptions(
@@ -1095,6 +1095,13 @@ IOReturn DFIOAcceleratorUC::externalMethod(uint32_t selector,
       (void)df_mali_flush_pt();
     }
     IOLockUnlock(g_gpu_lock);
+    if (rc != 0 && rc != -11) {
+      static unsigned s_g2_rc_logs = 0;
+      if (s_g2_rc_logs++ < 16) {
+        printf("acc: G2 0x104 fail rc=%d n=%u sid=0x%x dst=%ux%u bpr=%u\n",
+               rc, hdr->quad_count, sid, fb_w, fb_h, fb_bpr);
+      }
+    }
     if (a->scalarOutputCount >= 1) a->scalarOutput[0] = (rc == 0) ? hdr->quad_count : 0;
     if (a->scalarOutputCount >= 2) a->scalarOutput[1] = tiler_us;
     if (a->scalarOutputCount >= 3) a->scalarOutput[2] = frag_us;

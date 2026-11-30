@@ -71,6 +71,7 @@ extern int thread_block(void *continuation);
 
 static volatile uint32_t *dfm_topck, *dfm_infra, *dfm_spm, *dfm_sysirq, *dfm_mfgcfg, *dfm_gpu;
 static int dfm_powered;
+static int dfm_as0_inited;          /* 1 once AS0 + static G2/MMIO/FB/wallpaper page tables are built */
 static uint32_t dfm_gpu_id;
 static int dfm_irq_enabled;
 static volatile uint32_t dfm_irq_raw;
@@ -559,7 +560,6 @@ static uint8_t dfm_g2_heap[0x80000] __attribute__((aligned(0x4000)));   /* 512 K
 static unsigned dfm_pt_used;
 static uint64_t dfm_pt_pa;
 static int dfm_comp_state;          /* 0 off, 1 armed (after Ctrl-P), 2 tables built, -1 failed */
-static int dfm_as0_inited;          /* 1 once AS0 + static G2/MMIO/FB/wallpaper page tables are built */
 static const uint32_t *dfm_comp_swfb;
 static uint32_t dfm_comp_frames;
 static uint32_t dfm_g1_jobs;

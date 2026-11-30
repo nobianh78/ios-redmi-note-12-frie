@@ -97,6 +97,7 @@ extern "C" int df_mali_unmap_surface(uint32_t sid);
 extern "C" int df_mali_map_user_pages(uint32_t slot, const uint64_t *pas, uint32_t npages, uint64_t *out_gpu_va);
 extern "C" void df_mali_unmap_user_pages(uint32_t slot, uint32_t npages);
 extern "C" int df_mali_flush_pt(void);
+extern "C" int df_mali_map_stage(const void *kva, uint32_t alloc_size, uint64_t *out_gpu_va);
 extern "C" int df_mali_fill_rect(uint64_t target_gpu_va, uint32_t fb_w, uint32_t fb_h,
     uint32_t fb_stride, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
     uint32_t argb, void *target_kva, uint32_t target_alloc_sz);
@@ -163,8 +164,17 @@ struct DFGpuSubmitHeader {
 #define DF_GPU_G2_MAX_QUADS  128U
 #define DF_GPU_SID_WALL      0xFFFFFFFFU /* built-in 544x1200 wallpaper @ 0x30000000 */
 #define DF_GPU_SID_USER_VA   0xFFFFFFFEU /* caller user-space buffer pinned via fTask */
+#define DF_GPU_SID_STAGE     0xFFFFFFFDU /* permanent 4 MB GPU texture staging offset */
+#define DF_GPU_SID_STAGE_DST 0xFFFFFFFCU /* permanent 2 MB GPU destination staging area */
+#define DF_GPU_STAGE_TEX_SZ  (4u * 1024u * 1024u)
+#define DF_GPU_STAGE_DST_OFF DF_GPU_STAGE_TEX_SZ
+#define DF_GPU_STAGE_DST_SZ  (2u * 1024u * 1024u)
+#define DF_GPU_STAGE_TOTAL   (DF_GPU_STAGE_TEX_SZ + DF_GPU_STAGE_DST_SZ)
 #define DF_GPU_G2_MAX_PIN    64U
 #define DF_GPU_G2_MAX_PAGES  4096U       /* 16 MB max single surface */
+
+static IOBufferMemoryDescriptor *g_gpu_stage_md = NULL;
+static uint8_t *g_gpu_stage_kva = NULL;
 
 struct DFGpuQuadIn {
   uint32_t kind;        /* 0=SOLID, 1=TEX, 2=BLUR */
@@ -388,6 +398,8 @@ public:
 class DFIOAcceleratorUC : public IOUserClient {
   OSDeclareDefaultStructors(DFIOAcceleratorUC);
   task_t fTask;
+  IOMemoryMap *fStageMap;
+  mach_vm_address_t fStageUva;
 
 public:
   virtual bool initWithTask(task_t owningTask, void *securityID,
@@ -458,6 +470,8 @@ bool DFIOAcceleratorUC::initWithTask(task_t owningTask, void *securityID,
     return false;
   }
   fTask = owningTask;
+  fStageMap = NULL;
+  fStageUva = 0;
   return true;
 }
 
@@ -703,6 +717,44 @@ IOReturn DFIOAcceleratorUC::externalMethod(uint32_t selector,
     if (a->scalarOutputCount >= 2) a->scalarOutput[1] = (uint64_t)(int64_t)last_rc;
     return (last_rc == 0) ? kIOReturnSuccess : kIOReturnError;
   }
+  if (selector == 0x105U) { /* DF_GPU_MAP_STAGE: map shared 6 MB GPU staging buffer into caller */
+    IOLockLock(g_g2_io_lock);
+    if (!g_gpu_stage_md) {
+      IOBufferMemoryDescriptor *md = IOBufferMemoryDescriptor::inTaskWithOptions(
+          kernel_task, kIODirectionInOut | kIOMemoryKernelUserShared,
+          (vm_size_t)DF_GPU_STAGE_TOTAL, page_size);
+      if (!md) {
+        IOLockUnlock(g_g2_io_lock);
+        return kIOReturnNoMemory;
+      }
+      uint8_t *kva = (uint8_t *)md->getBytesNoCopy();
+      if (!kva) {
+        md->release();
+        IOLockUnlock(g_g2_io_lock);
+        return kIOReturnNoMemory;
+      }
+      bzero(kva, DF_GPU_STAGE_TOTAL);
+      g_gpu_stage_md = md;
+      g_gpu_stage_kva = kva;
+    }
+    if (!fStageMap) {
+      task_t t = fTask ? fTask : current_task();
+      IOMemoryMap *m = g_gpu_stage_md->createMappingInTask(t, 0, kIOMapAnywhere);
+      if (!m) {
+        IOLockUnlock(g_g2_io_lock);
+        return kIOReturnNoMemory;
+      }
+      fStageMap = m;
+      fStageUva = m->getAddress();
+    }
+    mach_vm_address_t uva = fStageUva;
+    IOLockUnlock(g_g2_io_lock);
+    if (a->scalarOutputCount >= 1) a->scalarOutput[0] = (uint64_t)uva;
+    if (a->scalarOutputCount >= 2) a->scalarOutput[1] = DF_GPU_STAGE_TEX_SZ;
+    if (a->scalarOutputCount >= 3) a->scalarOutput[2] = DF_GPU_STAGE_DST_OFF;
+    if (a->scalarOutputCount >= 4) a->scalarOutput[3] = DF_GPU_STAGE_DST_SZ;
+    return kIOReturnSuccess;
+  }
   if (selector == 0x104U) { /* DF_GPU_SUBMIT_QUADS (Stage G2/G4 batched Tiler+Fragment + OOL + user-VA) */
     if (!g_gpu_lock || !g_g2_io_lock) {
       return kIOReturnNotReady;
@@ -750,8 +802,27 @@ IOReturn DFIOAcceleratorUC::externalMethod(uint32_t selector,
     uint32_t fb_w = DF_LCD_W, fb_h = DF_LCD_H, fb_bpr = DF_LCD_W * 4, fb_sz = DF_LCD_W * DF_LCD_H * 4;
     void *fb_kva = NULL;
     bool dst_is_user = (sid == DF_GPU_SID_USER_VA);
-    if (dst_is_user) {
-      if (!hdr->dst_user_va || hdr->dst_w == 0 || hdr->dst_h == 0 ||
+    bool dst_is_stage = (sid == DF_GPU_SID_STAGE_DST);
+    if (dst_is_stage) {
+      if (!g_gpu_stage_kva || !fStageUva || hdr->dst_user_va != 0 ||
+          hdr->dst_w == 0 || hdr->dst_h == 0 || hdr->dst_w > 4096 || hdr->dst_h > 4096 ||
+          hdr->dst_bpr < hdr->dst_w * 4U || (hdr->dst_bpr & 63U) != 0) {
+        IOLockUnlock(g_g2_io_lock);
+        return kIOReturnBadArgument;
+      }
+      uint64_t calc = (uint64_t)hdr->dst_bpr * (uint64_t)hdr->dst_h;
+      if (calc == 0 || calc > DF_GPU_STAGE_DST_SZ) {
+        IOLockUnlock(g_g2_io_lock);
+        return kIOReturnBadArgument;
+      }
+      fb_w = hdr->dst_w;
+      fb_h = hdr->dst_h;
+      fb_bpr = hdr->dst_bpr;
+      fb_sz = (uint32_t)calc;
+      fb_kva = g_gpu_stage_kva + DF_GPU_STAGE_DST_OFF;
+    } else if (dst_is_user) {
+      if (!hdr->dst_user_va || (hdr->dst_user_va & 63ULL) != 0 ||
+          hdr->dst_w == 0 || hdr->dst_h == 0 ||
           hdr->dst_w > 8192 || hdr->dst_h > 8192 || hdr->dst_bpr < hdr->dst_w * 4U ||
           (hdr->dst_bpr & 63U) != 0) {
         IOLockUnlock(g_g2_io_lock);
@@ -838,11 +909,19 @@ IOReturn DFIOAcceleratorUC::externalMethod(uint32_t selector,
       bzero(src_ios_sz, sizeof(src_ios_sz));
     }
     uint64_t target_va = 0;
+    uint64_t stage_gpu_va = 0;
+    uint64_t stage_tex_min = DF_GPU_STAGE_TEX_SZ, stage_tex_max = 0;
     uint32_t tiler_us = 0, frag_us = 0;
     uint64_t cleaned_mask = 0;
     int rc = 0;
     IOLockLock(g_gpu_lock);
-    if (dst_is_user) {
+    if (dst_is_stage) {
+      if (df_mali_map_stage(g_gpu_stage_kva, DF_GPU_STAGE_TOTAL, &stage_gpu_va) != 0) {
+        rc = -25;
+      } else {
+        target_va = stage_gpu_va + DF_GPU_STAGE_DST_OFF;
+      }
+    } else if (dst_is_user) {
       if (df_pin_and_map_user(utask, pins, &npins, &pt_dirty,
                               hdr->dst_user_va, fb_sz, true, &target_va) != 0) {
         rc = -20;
@@ -875,6 +954,24 @@ IOReturn DFIOAcceleratorUC::externalMethod(uint32_t selector,
             qd->src_h = DF_WALL_H;
             qd->src_bpr = DF_WALL_W * 4U;
             qd->src_fmt = 0U;
+          } else if (ssid == DF_GPU_SID_STAGE) {
+            uint64_t slen = (uint64_t)qin[i].src_bpr * (uint64_t)qin[i].src_h;
+            uint64_t soff = qin[i].src_user_va;
+            if (g_gpu_stage_kva && fStageUva && qin[i].src_w > 0 && qin[i].src_h > 0 &&
+                (qin[i].src_bpr & 63U) == 0 && (soff & 63ULL) == 0 &&
+                slen > 0 && soff <= DF_GPU_STAGE_TEX_SZ && slen <= (DF_GPU_STAGE_TEX_SZ - soff) &&
+                (stage_gpu_va != 0 ||
+                 df_mali_map_stage(g_gpu_stage_kva, DF_GPU_STAGE_TOTAL, &stage_gpu_va) == 0)) {
+              qd->src_gpu_va = stage_gpu_va + soff;
+              qd->src_w = qin[i].src_w;
+              qd->src_h = qin[i].src_h;
+              qd->src_bpr = qin[i].src_bpr;
+              if (soff < stage_tex_min) stage_tex_min = soff;
+              if (soff + slen > stage_tex_max) stage_tex_max = soff + slen;
+            } else {
+              rc = -26;
+              break;
+            }
           } else if (ssid == DF_GPU_SID_USER_VA && src_ios_sid[i] != 0U) {
             uint32_t msid = src_ios_sid[i];
             const void *skva = src_ios_kva[i];
@@ -901,7 +998,8 @@ IOReturn DFIOAcceleratorUC::externalMethod(uint32_t selector,
           } else if (ssid == DF_GPU_SID_USER_VA) {
             uint64_t slen = (uint64_t)qin[i].src_bpr * (uint64_t)qin[i].src_h;
             uint64_t sva = 0;
-            if (qin[i].src_user_va && qin[i].src_w > 0 && qin[i].src_h > 0 &&
+            if (qin[i].src_user_va && (qin[i].src_user_va & 63ULL) == 0 &&
+                qin[i].src_w > 0 && qin[i].src_h > 0 &&
                 (qin[i].src_bpr & 63U) == 0 && slen > 0 && slen <= (16u * 1024u * 1024u) &&
                 df_pin_and_map_user(utask, pins, &npins, &pt_dirty,
                                     qin[i].src_user_va, (uint32_t)slen, false, &sva) == 0) {
@@ -951,6 +1049,14 @@ IOReturn DFIOAcceleratorUC::externalMethod(uint32_t selector,
           rc = -23;
         }
       }
+      if (rc == 0 && stage_tex_max > stage_tex_min) {
+        uintptr_t sa = ((uintptr_t)g_gpu_stage_kva + (uintptr_t)stage_tex_min) & ~63UL;
+        uintptr_t se = (uintptr_t)g_gpu_stage_kva + (uintptr_t)stage_tex_max;
+        for (; sa < se; sa += 64) {
+          __asm__ volatile("dc cvac, %0" ::"r"(sa) : "memory");
+        }
+        __asm__ volatile("dsb sy" ::: "memory");
+      }
       if (rc == 0) {
         rc = df_mali_submit_quads(target_va, fb_w, fb_h, fb_bpr,
             hdr->flags, hdr->clear_argb,
@@ -962,8 +1068,9 @@ IOReturn DFIOAcceleratorUC::externalMethod(uint32_t selector,
     /* Invalidate CPU cache on user-VA target dirty rows after GPU writeback, then unpin all */
     if (npins > 0) {
       if (dst_is_user && rc == 0 && pins[0].is_target && pins[0].md) {
-        uint32_t dy0 = hdr->dirty_y0 < fb_h ? hdr->dirty_y0 : 0;
-        uint32_t dy1 = (hdr->dirty_y1 < fb_h && hdr->dirty_y1 >= dy0) ? hdr->dirty_y1 : (fb_h - 1U);
+        uint32_t dy0 = hdr->dirty_y0 < fb_h ? (hdr->dirty_y0 & ~15U) : 0;
+        uint32_t dy1 = (hdr->dirty_y1 < fb_h && hdr->dirty_y1 >= dy0) ? (hdr->dirty_y1 | 15U) : (fb_h - 1U);
+        if (dy1 >= fb_h) dy1 = fb_h - 1U;
         uint64_t pg_off = pins[0].user_va & 0xfffULL;
         IOByteCount rstart = pg_off + (IOByteCount)dy0 * fb_bpr;
         IOByteCount rlen = (IOByteCount)(dy1 - dy0 + 1U) * fb_bpr;
@@ -999,6 +1106,13 @@ IOReturn DFIOAcceleratorUC::externalMethod(uint32_t selector,
 }
 
 IOReturn DFIOAcceleratorUC::clientClose(void) {
+  if (g_g2_io_lock) IOLockLock(g_g2_io_lock);
+  if (fStageMap) {
+    fStageMap->release();
+    fStageMap = NULL;
+  }
+  fStageUva = 0;
+  if (g_g2_io_lock) IOLockUnlock(g_g2_io_lock);
   terminate();
   return kIOReturnSuccess;
 }

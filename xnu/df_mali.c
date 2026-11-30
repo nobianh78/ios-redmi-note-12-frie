@@ -549,6 +549,10 @@ extern const uint32_t df_wall_px[];
 #define DFM_USER_MAX_SLOTS 64u
 #define DFM_USER_VA_BASE  0x200000000ULL                /* 8 GB mark: scratch user-VA slots 0..63 (16 MB/slot) */
 #define DFM_USER_SLOT_SH  24u                           /* 16 MB VA stride per user-VA slot */
+#define DFM_STAGE_VA      0x180000000ULL                /* 6 GB mark: permanent G4.3 staging buffer (up to 8 MB) */
+
+static const void *dfm_stage_kva;
+static uint32_t dfm_stage_sz;
 
 static uint8_t dfm_pt[DFM_PT_BYTES] __attribute__((aligned(0x4000)));
 static uint8_t dfm_g2_blob_k[0x4000] __attribute__((aligned(0x4000)));
@@ -936,6 +940,8 @@ dfm_ensure_as0_ready(void)
 	for (unsigned i = 0; i < DFM_MAX_SURFS; i++) {
 		dfm_surfs[i].mapped = 0;
 	}
+	dfm_stage_kva = 0;
+	dfm_stage_sz = 0;
 	for (unsigned i = 0; i < sizeof(dfm_g2_blob_k); i++) {
 		dfm_g2_blob_k[i] = (i < DF_MALI_G2_BLOB_SIZE) ? df_mali_g2_blob[i] : 0;
 	}
@@ -1230,6 +1236,33 @@ df_mali_flush_pt(void)
 	return dfm_as_cmd(1 /* UPDATE */);
 }
 
+int df_mali_map_stage(const void *kva, uint32_t alloc_size, uint64_t *out_gpu_va);
+int
+df_mali_map_stage(const void *kva, uint32_t alloc_size, uint64_t *out_gpu_va)
+{
+	if (!kva || !out_gpu_va || alloc_size == 0 || alloc_size > (8u * 1024u * 1024u) ||
+	    dfm_ensure_as0_ready() != 0) {
+		return -1;
+	}
+	if (dfm_stage_kva == kva && dfm_stage_sz == alloc_size) {
+		*out_gpu_va = DFM_STAGE_VA;
+		return 0;
+	}
+	if (dfm_map_kva(DFM_STAGE_VA, kva, alloc_size) != 0) {
+		printf("mali: map_stage sz=%u OOM in PT pool (%u/%u KB)\n",
+		    alloc_size, dfm_pt_used >> 10, DFM_PT_BYTES >> 10);
+		return -2;
+	}
+	dfm_clean(dfm_pt, dfm_pt_used);
+	if (dfm_as_cmd(1 /* UPDATE */) != 0) {
+		return -3;
+	}
+	dfm_stage_kva = kva;
+	dfm_stage_sz = alloc_size;
+	*out_gpu_va = DFM_STAGE_VA;
+	return 0;
+}
+
 /* ---------------- G2: Bifrost v7 Batched Tiler + Fragment 2D/2.5D Quad Pipeline ---------------- */
 
 /* Must match DFGpuQuadResolved in xnu/df_mfb.cpp (pure integer IEEE-754 float bits, no kernel FP) */
@@ -1316,7 +1349,8 @@ df_mali_submit_quads(uint64_t target_gpu_va, uint32_t fb_w, uint32_t fb_h,
 	uint32_t fbh_f32 = dfm_u32_to_f32(fb_h);
 
 	/* 2. Optional Pre-Frame 0 DCD (+0x600) to preserve existing destination pixels */
-	int preserve_dst = (batch_flags & 1u) ? 1 : 0;
+	int preserve_dst = ((batch_flags & 1u) && !(batch_flags & 2u) &&
+	    (fb_stride & 63u) == 0 && (target_gpu_va & 63ULL) == 0) ? 1 : 0;
 	if (preserve_dst) {
 		uint32_t *psrf = (uint32_t *)(wm + 0x740);
 		dfm_put64((uint8_t *)psrf, 0, target_gpu_va);
@@ -1484,8 +1518,11 @@ df_mali_submit_quads(uint64_t target_gpu_va, uint32_t fb_w, uint32_t fb_h,
 
 	/* Clean target surface & descriptor/heap caches before submitting to Mali */
 	if (target_kva && target_alloc_sz) {
-		uint64_t row_off = (uint64_t)dirty_y0 * fb_stride;
-		uint64_t row_len = (uint64_t)(dirty_y1 - dirty_y0 + 1u) * fb_stride;
+		uint32_t cy0 = dirty_y0 & ~15u;
+		uint32_t cy1 = (dirty_y1 | 15u);
+		if (cy1 >= fb_h) cy1 = fb_h - 1u;
+		uint64_t row_off = (uint64_t)cy0 * fb_stride;
+		uint64_t row_len = (uint64_t)(cy1 - cy0 + 1u) * fb_stride;
 		if (row_off < target_alloc_sz) {
 			if (row_off + row_len > target_alloc_sz) row_len = target_alloc_sz - row_off;
 			dfm_clean((const uint8_t *)target_kva + row_off, row_len);
@@ -1533,8 +1570,11 @@ df_mali_submit_quads(uint64_t target_gpu_va, uint32_t fb_w, uint32_t fb_h,
 	uint64_t t2 = mach_absolute_time();
 	dfm_clean(fj, 64);
 	if (target_kva && target_alloc_sz) {
-		uint64_t row_off = (uint64_t)dirty_y0 * fb_stride;
-		uint64_t row_len = (uint64_t)(dirty_y1 - dirty_y0 + 1u) * fb_stride;
+		uint32_t cy0 = dirty_y0 & ~15u;
+		uint32_t cy1 = (dirty_y1 | 15u);
+		if (cy1 >= fb_h) cy1 = fb_h - 1u;
+		uint64_t row_off = (uint64_t)cy0 * fb_stride;
+		uint64_t row_len = (uint64_t)(cy1 - cy0 + 1u) * fb_stride;
 		if (row_off < target_alloc_sz) {
 			if (row_off + row_len > target_alloc_sz) row_len = target_alloc_sz - row_off;
 			dfm_clean((const uint8_t *)target_kva + row_off, row_len);
@@ -1553,6 +1593,16 @@ df_mali_submit_quads(uint64_t target_gpu_va, uint32_t fb_w, uint32_t fb_h,
 		    dfm_r(dfm_gpu, JS0 + JS_STATUS), mmu_st,
 		    dfm_r(dfm_gpu, AS0 + AS_FAULTSTATUS), dfm_r(dfm_gpu, AS0 + AS_FAULTADDR_HI),
 		    dfm_r(dfm_gpu, AS0 + AS_FAULTADDR_LO));
+		if (!ok_f) {
+			printf("mali: G2 FAIL dst=0x%llx %ux%u bpr=%u fl=0x%x dirty=(%u,%u)-(%u,%u)\n",
+			    target_gpu_va, fb_w, fb_h, fb_stride, batch_flags, dirty_x0, dirty_y0, dirty_x1, dirty_y1);
+			for (uint32_t qi = 0; qi < count && qi < 4u; qi++) {
+				printf("  q[%u] k=%u fl=0x%x src=0x%llx %ux%u bpr=%u fmt=%u sc=(%u,%u)-(%u,%u)\n",
+				    qi, quads[qi].kind, quads[qi].flags, quads[qi].src_gpu_va,
+				    quads[qi].src_w, quads[qi].src_h, quads[qi].src_bpr, quads[qi].src_fmt,
+				    quads[qi].sc_x0, quads[qi].sc_y0, quads[qi].sc_x1, quads[qi].sc_y1);
+			}
+		}
 	}
 	if (!ok_f || mmu_st != 0) {
 		dfm_w(dfm_gpu, MMU_IRQ_CLEAR, 0xffffffffu);

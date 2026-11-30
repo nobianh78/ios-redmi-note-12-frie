@@ -51,9 +51,12 @@ typedef kern_return_t (*fn_IOObjectRelease)(uint32_t);
 #define SLOT_FLUSH        109
 #define SLOT_SET_DST      122
 
-#define DF_GPU_G2_MAGIC    0x44464732U
-#define DF_GPU_SID_USER_VA 0xFFFFFFFEU
-#define DF_BATCH_MAX       64U
+#define DF_GPU_G2_MAGIC      0x44464732U
+#define DF_GPU_SID_USER_VA   0xFFFFFFFEU
+#define DF_GPU_SID_STAGE     0xFFFFFFFDU
+#define DF_GPU_SID_STAGE_DST 0xFFFFFFFCU
+#define DF_BATCH_MAX         64U
+#define DF_STAGE_DEDUP_MAX   32U
 
 struct DFGpuQuadIn {
     uint32_t kind;        /* 0=SOLID, 1=TEX, 2=BLUR */
@@ -129,7 +132,19 @@ static int32_t  g_dirty_x0, g_dirty_y0, g_dirty_x1, g_dirty_y1;
 static uint64_t g_frames;
 static uint64_t g_gpu_batches, g_gpu_quads, g_gpu_us_acc, g_gpu_tiler_us, g_gpu_frag_us;
 static uint64_t g_cpu_draws, g_cpu_draw_us_acc, g_cnt_blur, g_blur_us_acc, g_cnt_clear, g_clear_us_acc;
-static uint64_t g_skip_align, g_skip_shader, g_skip_blend, g_skip_fmt, g_skip_other;
+static uint64_t g_skip_dst_aln, g_skip_tex_aln, g_skip_shader, g_skip_blend, g_skip_fmt, g_skip_other;
+static uint64_t g_staged_tex, g_staged_dst, g_staged_hit;
+static uint64_t g_skip_bm_hist[64], g_skip_bm_ovf, g_skip_sh_hist[32];
+static uint32_t g_blur_log_cnt;
+static uint8_t *g_tex_stage, *g_dst_stage;
+static uint32_t g_tex_stage_sz, g_dst_stage_sz, g_tex_stage_off;
+static int g_batch_dst_staged;
+struct DFStageDedup {
+    uint64_t va;
+    uint32_t w, h, bpr, fmt, off, abpr;
+};
+static struct DFStageDedup g_stage_dedup[DF_STAGE_DEDUP_MAX];
+static uint32_t g_stage_dedup_cnt;
 static mach_timebase_info_data_t g_tb = {1, 1};
 
 static inline uint64_t now_us(void)
@@ -185,22 +200,60 @@ static void dfgpu_check_mali_ready(void)
 
 static void dfgpu_flush_batch(void)
 {
-    if (g_batch_cnt == 0) return;
+    int dst_staged = g_batch_dst_staged;
+    g_batch_dst_staged = 0;
+    if (g_batch_cnt == 0) {
+        g_tex_stage_off = 0;
+        g_stage_dedup_cnt = 0;
+        return;
+    }
     uint32_t n = g_batch_cnt;
     g_batch_cnt = 0;
 
-    if (!g_acc_conn || !g_io_call || !g_mali_ready || g_gpu_disabled) return;
-    if (g_dirty_x0 > g_dirty_x1 || g_dirty_y0 > g_dirty_y1) return;
+    if (!g_acc_conn || !g_io_call || !g_mali_ready || g_gpu_disabled ||
+        g_dirty_x0 > g_dirty_x1 || g_dirty_y0 > g_dirty_y1) {
+        g_tex_stage_off = 0;
+        g_stage_dedup_cnt = 0;
+        return;
+    }
+
+    uint32_t target_sid = DF_GPU_SID_USER_VA;
+    uint32_t submit_bpr = g_batch_dst_bpr;
+    uint64_t submit_uva = g_batch_dst_va;
+    int32_t ty0 = 0, ty1 = -1;
+    uint32_t row_bytes = g_batch_dst_w * 4U;
+    uint32_t dst_abpr = (row_bytes + 63U) & ~63U;
+
+    if (dst_staged) {
+        if (!g_dst_stage || (uint64_t)dst_abpr * (uint64_t)g_batch_dst_h > g_dst_stage_sz) {
+            g_tex_stage_off = 0;
+            g_stage_dedup_cnt = 0;
+            return;
+        }
+        ty0 = g_dirty_y0 & ~15;
+        ty1 = g_dirty_y1 | 15;
+        if (ty0 < 0) ty0 = 0;
+        if (ty1 >= (int32_t)g_batch_dst_h) ty1 = (int32_t)g_batch_dst_h - 1;
+        const uint8_t *src_base = (const uint8_t *)(uintptr_t)g_batch_dst_va;
+        for (int32_t y = ty0; y <= ty1; y++) {
+            memcpy(g_dst_stage + (size_t)y * dst_abpr,
+                   src_base + (size_t)y * g_batch_dst_bpr,
+                   row_bytes);
+        }
+        target_sid = DF_GPU_SID_STAGE_DST;
+        submit_bpr = dst_abpr;
+        submit_uva = 0;
+    }
 
     g_batch.hdr.magic       = DF_GPU_G2_MAGIC;
-    g_batch.hdr.target_sid  = DF_GPU_SID_USER_VA;
+    g_batch.hdr.target_sid  = target_sid;
     g_batch.hdr.quad_count  = n;
     g_batch.hdr.flags       = 1U; /* preserve_dst (preload existing surface pixels) */
     g_batch.hdr.clear_argb  = 0;
     g_batch.hdr.dst_w       = g_batch_dst_w;
     g_batch.hdr.dst_h       = g_batch_dst_h;
-    g_batch.hdr.dst_bpr     = g_batch_dst_bpr;
-    g_batch.hdr.dst_user_va = g_batch_dst_va;
+    g_batch.hdr.dst_bpr     = submit_bpr;
+    g_batch.hdr.dst_user_va = submit_uva;
     g_batch.hdr.dirty_x0    = (uint16_t)g_dirty_x0;
     g_batch.hdr.dirty_y0    = (uint16_t)g_dirty_y0;
     g_batch.hdr.dirty_x1    = (uint16_t)g_dirty_x1;
@@ -214,6 +267,15 @@ static void dfgpu_flush_batch(void)
     uint64_t dt = now_us() - t0;
 
     if (kr == KERN_SUCCESS) {
+        if (dst_staged) {
+            uint8_t *dst_base = (uint8_t *)(uintptr_t)g_batch_dst_va;
+            for (int32_t y = ty0; y <= ty1; y++) {
+                memcpy(dst_base + (size_t)y * g_batch_dst_bpr,
+                       g_dst_stage + (size_t)y * dst_abpr,
+                       row_bytes);
+            }
+            g_staged_dst++;
+        }
         g_gpu_batches++;
         g_gpu_quads += n;
         g_gpu_us_acc += dt;
@@ -223,22 +285,24 @@ static void dfgpu_flush_batch(void)
         g_gpu_err_cnt++;
         if (g_gpu_err_cnt <= 6) {
             if (g_log) {
-                fprintf(g_log, "DFGPU: batch err #%u kr=0x%x rc=%lld n=%u dst=%ux%u bpr=%u va=0x%llx\n",
+                fprintf(g_log, "DFGPU: batch err #%u kr=0x%x rc=%lld n=%u dst=%ux%u bpr=%u va=0x%llx stg=%d\n",
                         g_gpu_err_cnt, kr, (long long)res[3], n,
-                        g_batch_dst_w, g_batch_dst_h, g_batch_dst_bpr,
-                        (unsigned long long)g_batch_dst_va);
+                        g_batch_dst_w, g_batch_dst_h, submit_bpr,
+                        (unsigned long long)g_batch_dst_va, dst_staged);
                 fflush(g_log);
             }
-            fprintf(stderr, "DFGPU: batch err #%u kr=0x%x rc=%lld n=%u dst=%ux%u bpr=%u va=0x%llx\n",
+            fprintf(stderr, "DFGPU: batch err #%u kr=0x%x rc=%lld n=%u dst=%ux%u bpr=%u va=0x%llx stg=%d\n",
                     g_gpu_err_cnt, kr, (long long)res[3], n,
-                    g_batch_dst_w, g_batch_dst_h, g_batch_dst_bpr,
-                    (unsigned long long)g_batch_dst_va);
+                    g_batch_dst_w, g_batch_dst_h, submit_bpr,
+                    (unsigned long long)g_batch_dst_va, dst_staged);
         }
         if (g_gpu_err_cnt >= 6) {
             g_gpu_disabled = 1;
             if (g_log) { fprintf(g_log, "DFGPU: too many GPU errors, falling back to CPU\n"); fflush(g_log); }
         }
     }
+    g_tex_stage_off = 0;
+    g_stage_dedup_cnt = 0;
 }
 
 static void dfgpu_log_stats(const char *tag)
@@ -247,10 +311,30 @@ static void dfgpu_log_stats(const char *tag)
     fprintf(g_log,
         "=== DFGPU %s frame=%llu | GPU batches=%llu quads=%llu (%lluus: tiler=%llu frag=%llu) | "
         "CPU draw=%llu(%lluus) blur=%llu(%lluus) clear=%llu(%lluus) | "
-        "skip(sh=%llu bl=%llu fmt=%llu aln=%llu oth=%llu) ===\n",
+        "skip(sh=%llu bl=%llu fmt=%llu daln=%llu taln=%llu oth=%llu) stg(tex=%llu dst=%llu hit=%llu) ===\n",
         tag, g_frames, g_gpu_batches, g_gpu_quads, g_gpu_us_acc, g_gpu_tiler_us, g_gpu_frag_us,
         g_cpu_draws, g_cpu_draw_us_acc, g_cnt_blur, g_blur_us_acc, g_cnt_clear, g_clear_us_acc,
-        g_skip_shader, g_skip_blend, g_skip_fmt, g_skip_align, g_skip_other);
+        g_skip_shader, g_skip_blend, g_skip_fmt, g_skip_dst_aln, g_skip_tex_aln, g_skip_other,
+        g_staged_tex, g_staged_dst, g_staged_hit);
+    if (g_frames == 15 || (g_frames % 100) == 0) {
+        fprintf(g_log, "DFGPU_HIST frame=%llu bm_ovf=%llu bm=[", g_frames, g_skip_bm_ovf);
+        int first = 1;
+        for (int i = 0; i < 64; i++) {
+            if (g_skip_bm_hist[i]) {
+                fprintf(g_log, "%s%d:%llu", first ? "" : " ", i, g_skip_bm_hist[i]);
+                first = 0;
+            }
+        }
+        fprintf(g_log, "] sh=[");
+        first = 1;
+        for (int i = 0; i < 32; i++) {
+            if (g_skip_sh_hist[i]) {
+                fprintf(g_log, "%s%d:%llu", first ? "" : " ", i, g_skip_sh_hist[i]);
+                first = 0;
+            }
+        }
+        fprintf(g_log, "]\n");
+    }
     fflush(g_log);
 }
 
@@ -270,7 +354,7 @@ static int try_gpu_draw_elements(void *ctx, uint32_t mode, uint32_t count,
     uint8_t *state = *(uint8_t **)(c + 0x10);
     if (!state) { g_skip_other++; return 0; }
 
-    /* Destination check: 32-bit BGRA, no separate mask plane, 64-byte aligned stride */
+    /* Destination check: 32-bit BGRA, no separate mask plane; stage non-64B dst when <= 2 MB */
     uint8_t *dst_ptr = *(uint8_t **)(c + 0x710);
     uint8_t *dst_msk = *(uint8_t **)(c + 0x718);
     int64_t dst_stride_s = *(int64_t *)(c + 0x720);
@@ -292,9 +376,18 @@ static int try_gpu_draw_elements(void *ctx, uint32_t mode, uint32_t count,
     int y_flip = (dst_stride_s < 0);
     uint32_t dst_bpr = (uint32_t)(y_flip ? -dst_stride_s : dst_stride_s);
     uint64_t dst_va = (uint64_t)(y_flip ? (dst_ptr + (int64_t)(dh - 1) * dst_stride_s) : dst_ptr);
-    if ((dst_bpr & 63U) != 0 || dst_bpr < (uint32_t)dw * 4U) {
-        g_skip_align++;
+    if (dst_bpr < (uint32_t)dw * 4U) {
+        g_skip_other++;
         return 0;
+    }
+    int dst_needs_stage = ((dst_bpr & 63U) != 0 || (dst_va & 63ULL) != 0) ? 1 : 0;
+    if (dst_needs_stage) {
+        uint32_t dst_abpr = ((uint32_t)dw * 4U + 63U) & ~63U;
+        uint64_t dst_asz = (uint64_t)dst_abpr * (uint64_t)dh;
+        if (!g_dst_stage || dst_asz == 0 || dst_asz > g_dst_stage_sz) {
+            g_skip_dst_aln++;
+            return 0;
+        }
     }
 
     /* Blend mode check: b1=OPQ(0), b3=SrcOver(1), b12=ADD(2) */
@@ -303,10 +396,15 @@ static int try_gpu_draw_elements(void *ctx, uint32_t mode, uint32_t count,
     if (bm == 1) gpu_blend = 0;
     else if (bm == 3) gpu_blend = 1;
     else if (bm == 12) gpu_blend = 2;
-    else { g_skip_blend++; return 0; }
+    else {
+        if (bm < 64) g_skip_bm_hist[bm]++;
+        g_skip_blend++;
+        return 0;
+    }
 
     /* Skip special per-context color blend/matrix overrides */
     if ((state[0x1b1] & 1U) != 0) {
+        g_skip_bm_ovf++;
         g_skip_blend++;
         return 0;
     }
@@ -314,6 +412,7 @@ static int try_gpu_draw_elements(void *ctx, uint32_t mode, uint32_t count,
     /* Shader check: s0 (SOLID), s1 (TEX), s3 (TEX * vertex_color) */
     uint8_t sh = state[0x10];
     if (sh != 0 && sh != 1 && sh != 3) {
+        if (sh < 32) g_skip_sh_hist[sh]++;
         g_skip_shader++;
         return 0;
     }
@@ -321,6 +420,9 @@ static int try_gpu_draw_elements(void *ctx, uint32_t mode, uint32_t count,
     /* Texture resolution for s1 / s3 */
     uint64_t tex_va = 0;
     uint32_t tex_w = 0, tex_h = 0, tex_bpr = 0, tex_fmt = 0, tex_nearest = 0;
+    uint32_t row_bytes = 0, tex_abpr = 0;
+    uint64_t tex_asz = 0;
+    int tex_needs_stage = 0;
     float su = 1.0f, sv = 1.0f, bu = 0.0f, bv = 0.0f;
     if (sh != 0) {
         uint16_t t0type = *(uint16_t *)(state + 0x90);
@@ -363,15 +465,28 @@ static int try_gpu_draw_elements(void *ctx, uint32_t mode, uint32_t count,
             g_skip_other++;
             return 0;
         }
-        if ((tex_bpr & 63U) != 0) {
-            g_skip_align++;
-            return 0;
-        }
         if (fmt_raw == 1) tex_fmt = 0;       /* BGRA8888 */
         else if (fmt_raw == 3) tex_fmt = 1;  /* BGRX8888 */
         else if (fmt_raw == 9) tex_fmt = 2;  /* A8 -> (a,a,a,a) */
         else if (fmt_raw == 10) tex_fmt = 3; /* L8 -> (l,l,l,1) */
         else { g_skip_fmt++; return 0; }
+
+        row_bytes = tex_w * ((tex_fmt < 2U) ? 4U : 1U);
+        if (row_bytes == 0 || row_bytes > tex_bpr) {
+            g_skip_other++;
+            return 0;
+        }
+        tex_abpr = (row_bytes + 63U) & ~63U;
+        tex_asz = (uint64_t)tex_abpr * (uint64_t)tex_h;
+        tex_needs_stage = ((tex_bpr & 63U) != 0 || (tex_va & 63ULL) != 0 ||
+                           (g_tex_stage && tex_asz <= (64U * 1024U))) ? 1 : 0;
+        if (tex_needs_stage && (!g_tex_stage || tex_asz == 0 || tex_asz > g_tex_stage_sz)) {
+            if ((tex_bpr & 63U) != 0 || (tex_va & 63ULL) != 0) {
+                g_skip_tex_aln++;
+                return 0;
+            }
+            tex_needs_stage = 0;
+        }
 
         /* Texture filter mode at state+0x13: 0 = nearest */
         if (state[0x13] == 0) tex_nearest = 4U;
@@ -551,18 +666,76 @@ static int try_gpu_draw_elements(void *ctx, uint32_t mode, uint32_t count,
 
     if (valid_n == 0) return 1;
 
-    /* Flush if switching destination surface or batch full */
+    int same_dst = (g_batch_cnt > 0 &&
+                    g_batch_dst_va == dst_va && g_batch_dst_w == (uint32_t)dw &&
+                    g_batch_dst_h == (uint32_t)dh && g_batch_dst_bpr == dst_bpr &&
+                    g_batch_dst_staged == dst_needs_stage);
+
+    uint32_t stage_off = 0, stage_abpr = tex_abpr;
+    int dedup_hit = 0;
+    if (tex_needs_stage && same_dst && g_batch_cnt + valid_n <= DF_BATCH_MAX) {
+        for (uint32_t di = 0; di < g_stage_dedup_cnt; di++) {
+            if (g_stage_dedup[di].va == tex_va && g_stage_dedup[di].w == tex_w &&
+                g_stage_dedup[di].h == tex_h && g_stage_dedup[di].bpr == tex_bpr &&
+                g_stage_dedup[di].fmt == tex_fmt) {
+                stage_off = g_stage_dedup[di].off;
+                stage_abpr = g_stage_dedup[di].abpr;
+                dedup_hit = 1;
+                break;
+            }
+        }
+    }
+
+    /* Flush if switching destination surface, batch full, or staging buffer full */
     if (g_batch_cnt > 0 &&
-        (g_batch_dst_va != dst_va || g_batch_dst_w != (uint32_t)dw ||
-         g_batch_dst_h != (uint32_t)dh || g_batch_dst_bpr != dst_bpr ||
-         g_batch_cnt + valid_n > DF_BATCH_MAX)) {
+        (!same_dst || g_batch_cnt + valid_n > DF_BATCH_MAX ||
+         (tex_needs_stage && !dedup_hit && (uint64_t)g_tex_stage_off + tex_asz > g_tex_stage_sz))) {
         dfgpu_flush_batch();
     }
+
+    if (tex_needs_stage) {
+        if (dedup_hit) {
+            g_staged_hit++;
+        } else {
+            stage_off = g_tex_stage_off;
+            stage_abpr = tex_abpr;
+            const uint8_t *src_pix = (const uint8_t *)(uintptr_t)tex_va;
+            uint8_t *dst_pix = g_tex_stage + stage_off;
+            if (tex_bpr == tex_abpr) {
+                memcpy(dst_pix, src_pix, (size_t)tex_abpr * tex_h);
+            } else {
+                for (uint32_t y = 0; y < tex_h; y++) {
+                    memcpy(dst_pix + (size_t)y * tex_abpr,
+                           src_pix + (size_t)y * tex_bpr,
+                           row_bytes);
+                }
+            }
+            if (g_stage_dedup_cnt < DF_STAGE_DEDUP_MAX) {
+                struct DFStageDedup *de = &g_stage_dedup[g_stage_dedup_cnt++];
+                de->va = tex_va;
+                de->w = tex_w;
+                de->h = tex_h;
+                de->bpr = tex_bpr;
+                de->fmt = tex_fmt;
+                de->off = stage_off;
+                de->abpr = tex_abpr;
+            }
+            g_tex_stage_off = (uint32_t)(((uint64_t)stage_off + tex_asz + 63ULL) & ~63ULL);
+            g_staged_tex++;
+        }
+        for (uint32_t i = 0; i < valid_n; i++) {
+            local_qs[i].src_sid = DF_GPU_SID_STAGE;
+            local_qs[i].src_user_va = stage_off;
+            local_qs[i].src_bpr = stage_abpr;
+        }
+    }
+
     if (g_batch_cnt == 0) {
         g_batch_dst_va  = dst_va;
         g_batch_dst_w   = (uint32_t)dw;
         g_batch_dst_h   = (uint32_t)dh;
         g_batch_dst_bpr = dst_bpr;
+        g_batch_dst_staged = dst_needs_stage;
         g_dirty_x0 = q_bx0; g_dirty_y0 = q_by0;
         g_dirty_x1 = q_bx1; g_dirty_y1 = q_by1;
     } else {
@@ -626,6 +799,15 @@ static uint64_t hook_blur_surface(void *ctx, void *surf, void *params, void *a3,
     uint64_t a4, uint64_t a5, uint64_t a6, uint64_t a7, float s0, float s1)
 {
     dfgpu_flush_batch();
+    if (g_log && g_blur_log_cnt < 5) {
+        uint8_t *c = (uint8_t *)ctx;
+        int32_t dw = c ? (*(int32_t *)(c + 0x73c) - *(int32_t *)(c + 0x738)) : 0;
+        int32_t dh = c ? (*(int32_t *)(c + 0x744) - *(int32_t *)(c + 0x740)) : 0;
+        fprintf(g_log, "DFGPU: blur #%u surf=%p params=%p a3=%p s0=%.2f s1=%.2f dst=%dx%d\n",
+                g_blur_log_cnt, surf, params, a3, (double)s0, (double)s1, dw, dh);
+        fflush(g_log);
+        g_blur_log_cnt++;
+    }
     g_cnt_blur++;
     uint64_t t0 = now_us();
     uint64_t r = orig_blur_surface(ctx, surf, params, a3, a4, a5, a6, a7, s0, s1);
@@ -711,6 +893,20 @@ static void dfgpu_init(void)
                 if (pRel) pRel(svc);
                 if (kr == KERN_SUCCESS) {
                     dfgpu_check_mali_ready();
+                    uint64_t stg[4] = {0};
+                    uint32_t scnt = 4;
+                    if (g_io_call(g_acc_conn, 0x105, NULL, 0, NULL, 0, stg, &scnt, NULL, NULL) == KERN_SUCCESS &&
+                        stg[0] && stg[1] && stg[3]) {
+                        g_tex_stage = (uint8_t *)(uintptr_t)stg[0];
+                        g_tex_stage_sz = (uint32_t)stg[1];
+                        g_dst_stage = g_tex_stage + stg[2];
+                        g_dst_stage_sz = (uint32_t)stg[3];
+                        if (g_log) {
+                            fprintf(g_log, "DFGPU: staging mapped uva=0x%llx tex=%uKB dst=%uKB\n",
+                                    (unsigned long long)stg[0], g_tex_stage_sz >> 10, g_dst_stage_sz >> 10);
+                            fflush(g_log);
+                        }
+                    }
                 }
             }
         }
